@@ -305,6 +305,10 @@ class RssRow(Base):
     tid: Mapped[str] = mapped_column(String(40), primary_key=True)   # 站点种子 id
     title: Mapped[str | None] = mapped_column(String(500))
     size: Mapped[float | None] = mapped_column(Float)                # GB
+    #: ★ 19.16.56 字节级精确体积（YemaPT 自建索引的匹配判据）。
+    #: ``size`` 是 GB 浮点（保留 2 位后精度不够做「同一份文件」判定），这里存原始字节数；
+    #: float64 精确表示 < 2^53 的整数，百 GB 级种子无精度损失。
+    size_bytes: Mapped[float | None] = mapped_column(Float)
     downhash: Mapped[str | None] = mapped_column(String(200))        # HDDolby 类：RSS downhash
     download_url: Mapped[str | None] = mapped_column(String(800))    # 可复用直链（无则空）
     pub_at: Mapped[float | None] = mapped_column(Float)              # 站点发布时间

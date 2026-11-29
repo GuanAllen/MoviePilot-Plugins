@@ -11,7 +11,6 @@
 import base64
 import json
 import logging
-import os
 import re
 import threading
 import time
@@ -29,6 +28,12 @@ REUSE_MARK = "魔流-辅种"
 # 运行时导入（在 MoviePilot 环境才导入）
 logger = logging.getLogger("magicflow")
 DownloaderHelper = None
+
+# ★ 19.16.58：下载器的「配置名」和「类型」是两件事 —— 用户在 MP 里可以把 qB 叫「下载器1」。
+#   本集合用于把 MP 的 ``conf.type`` 回填到 ``downloader_name``（该字段历史上一路当类型用）。
+_KNOWN_DL_TYPES = ("qbittorrent", "transmission")
+#: 回退提醒只打一次：适配器是「每次取下载器都新建」的，不去重会把日志刷满。
+_WARNED_SERVICE_FALLBACK: Set[Tuple[str, str]] = set()
 
 # ★ 19.10.45：qB 删不掉的「标签名自带空白」脏标签 —— 服务端会 trim 输入、永远对不上，
 #   每轮重试纯属空转。只提示一次（进程级，热重载后重来一遍也无妨）。
@@ -69,38 +74,6 @@ def _tracker_domain_store(cache: Dict[str, Tuple[float, str]], h: str, ts: float
             for k in sorted(cache, key=lambda k: cache[k][0])[: len(cache) // 2]:
                 cache.pop(k, None)
         cache[h] = (ts, host)
-    except Exception:  # noqa: BLE001
-        pass
-
-
-# ★ 19.12.54：hash -> (ts, 全部 announce 域名)。与上面「首域名」缓存分开，
-#   互不污染 ``tracker_domain()`` 的契约与 tools/test_tracker_cache.py 断言。
-_TRACKER_DOMAINS_KEY = "tracker_domains_cache"
-_TRACKER_DOMAINS_CACHE: Dict[str, Tuple[float, Tuple[str, ...]]] = {}
-
-
-def _tracker_domains_cache() -> Dict[str, Tuple[float, Tuple[str, ...]]]:
-    """取/建「hash → (ts, 全部公告域名)」缓存（跨热重载共享的进程级单例）。"""
-    try:
-        from .persistence import _shared  # noqa: PLC0415
-        sh = _shared()
-        with sh.lock:
-            cache = sh.singletons.get(_TRACKER_DOMAINS_KEY)
-            if not isinstance(cache, dict):
-                cache = {}
-                sh.singletons[_TRACKER_DOMAINS_KEY] = cache
-        return cache
-    except Exception:  # noqa: BLE001
-        return _TRACKER_DOMAINS_CACHE
-
-
-def _tracker_domains_store(cache, h: str, ts: float, hosts) -> None:
-    """写「全部域名」缓存 + 同样的软上限淘汰。"""
-    try:
-        if len(cache) >= _TRACKER_DOMAIN_MAX and h not in cache:
-            for k in sorted(cache, key=lambda k: cache[k][0])[: len(cache) // 2]:
-                cache.pop(k, None)
-        cache[h] = (ts, tuple(hosts or ()))
     except Exception:  # noqa: BLE001
         pass
 
@@ -756,9 +729,13 @@ class DownloaderAdapter:
         初始化下载器适配器。
 
         Args:
-            downloader_name: 下载器名称 ("qbittorrent" | "transmission")
+            downloader_name: 下载器**类型**（"qbittorrent" | "transmission"）。历史命名沿用
+                `downloader_name`，但它一路被当类型用（见 1775/1787 的分支判断），**不是**
+                MP 里那条下载器配置的名字 —— 配置名另存 `service_name`（19.16.58）。
         """
         self.downloader_name = downloader_name
+        #: MP 里实际命中的下载器**配置名**（用户可能叫「下载器1」）。路径映射按它读配置。
+        self.service_name = downloader_name
         self._downloader = None
         self._service = None
         self.tags_enabled = True  # ★ 标签写开关（show_qb_tags=False 时由上层关掉）
@@ -783,20 +760,142 @@ class DownloaderAdapter:
                 logger.error(f"删除闸门安装器执行失败（fail-closed 兜底仍生效）: {_ins_err}")
 
     def _init_downloader(self) -> None:
-        """初始化下载器实例。"""
-        _ensure_sdk()
+        """初始化下载器实例（★ 19.16.58：名字找不到时按**类型**回退，不再直接判死）。
 
+        病根：``downloader_name`` 一直身兼两职 —— 既当类型（1775/1787 用 ``== "qbittorrent"``
+        分支），又当**配置名**去 ``get_service(name=...)`` 查。而 MP 的查找是字面比较
+        （``service.name == name``，见 ``app/application/service.py::get_service``），且只认
+        ``enabled`` 的配置。于是用户把下载器改名叫「下载器1」、或另建了一个 qB，插件永远
+        拿不到适配器：界面显示「下载器 qbittorrent 不可用」+「不支持读取全局参数」——
+        **后一句是前一句的后果**（``_qb_client()`` 为 None 时 ``get_app_preferences`` 只能这么回）。
+        实测那台机器：设定 → 下载器里唯一一条叫「下载器1」、类型 qBittorrent、已启用、默认。
+
+        回退顺序：① 原名（历史配置几乎都叫 qbittorrent，行为零变化）→ ② 同类型里 ``default``
+        的那条 → ③ 同类型里任意已启用的一条 → ④ 都没有才报错，并把**已配置清单**写进日志，
+        让用户一眼知道该改哪条。
+        """
+        _ensure_sdk()
         try:
             downloader_helper = DownloaderHelper()
-            self._service = downloader_helper.get_service(name=self.downloader_name)
-            if self._service and self._service.instance:
-                self._downloader = self._service.instance
-                logger.info(f"下载器适配器初始化成功: {self.downloader_name}")
-            else:
-                logger.warning(f"下载器 {self.downloader_name} 不可用")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.error(f"下载器适配器初始化失败: {e}")
             self._downloader = None
+            return
+
+        # ① 原名直接命中（绝大多数用户走这条）
+        _svc = self._svc_by_name(downloader_helper, self.downloader_name)
+        if _svc is not None:
+            self._adopt(_svc, self.downloader_name)
+            logger.info(f"下载器适配器初始化成功: {self.downloader_name}")
+            return
+
+        # ②③ 同类型回退
+        _name, _svc, _why = self._resolve_same_type(downloader_helper)
+        if _svc is not None:
+            self._adopt(_svc, _name)
+            _key = (self.downloader_name, _name)
+            if _key not in _WARNED_SERVICE_FALLBACK:
+                _WARNED_SERVICE_FALLBACK.add(_key)
+                # 只提醒一次：适配器是「每次取下载器都新建」的，不去重会刷满日志
+                logger.warning(
+                    f"下载器 {self.downloader_name} 未找到同名配置，已按类型回退到「{_name}」"
+                    f"（{self.downloader_name}）。建议把 MP 里这条下载器改名为 "
+                    f"{self.downloader_name}，或在插件设置里指定名称"
+                )
+            logger.info(f"下载器适配器初始化成功: {self.downloader_name}（配置名 {_name}）")
+            return
+
+        # ④ 一条都用不了 —— 文案必须带清单，否则用户只能看到「不可用」四个字
+        self._downloader = None
+        logger.warning(f"下载器 {self.downloader_name} 不可用{_why}")
+
+    def _adopt(self, svc: Any, service_name: str) -> None:
+        """接管一条 MP 服务：记配置名、取实例、并把类型对齐到 MP 的真实 type。
+
+        对齐类型是为了 ``downloader_name == "qbittorrent"`` 那一串分支（增量快照、单种限速、
+        应用偏好）在用户传进来的是**配置名**时也走对路 —— 例如 ``_get_downloader("下载器1")``。
+        """
+        self._service = svc
+        self._downloader = getattr(svc, "instance", None)
+        self.service_name = str(service_name or self.downloader_name)
+        _t = str(getattr(svc, "type", "") or "").strip().lower()
+        if _t in _KNOWN_DL_TYPES and _t != str(self.downloader_name or "").lower():
+            logger.info(f"下载器类型对齐: {self.downloader_name} → {_t}")
+            self.downloader_name = _t
+
+    @staticmethod
+    def _svc_by_name(downloader_helper: Any, name: str) -> Any:
+        """按配置名取服务实例；取不到或实例未就绪一律返回 None（交给回退分支）。"""
+        if not name:
+            return None
+        try:
+            svc = downloader_helper.get_service(name=name)
+        except TypeError:  # 老版 MP 的签名是 get_service(name, type=None) 的位置参数
+            try:
+                svc = downloader_helper.get_service(name)
+            except Exception:  # noqa: BLE001
+                return None
+        except Exception:  # noqa: BLE001
+            return None
+        try:
+            return svc if svc is not None and getattr(svc, "instance", None) is not None else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    @staticmethod
+    def _service_confs(downloader_helper: Any) -> List[Any]:
+        """取已启用的下载器配置列表（兼容 v2 的 list 与 v3 的 dict 两种返回）。"""
+        raw: Any = None
+        for _kwargs in ({"include_disabled": False}, {}):
+            try:
+                raw = downloader_helper.get_configs(**_kwargs)
+                break
+            except TypeError:  # v2 不接受 include_disabled
+                continue
+            except Exception:  # noqa: BLE001
+                return []
+        if isinstance(raw, dict):
+            items = list(raw.values())
+        elif isinstance(raw, (list, tuple)):
+            items = list(raw)
+        else:
+            return []
+        return [c for c in items if c is not None]
+
+    @staticmethod
+    def _type_match(conf_type: str, want: str) -> bool:
+        """类型是否对得上。``want`` 可能是类型名，也可能被误传成配置名（含类型前缀）。"""
+        t, w = (conf_type or "").strip().lower(), (want or "").strip().lower()
+        if not t or not w:
+            return False
+        return t == w or t in w or w in t
+
+    def _resolve_same_type(self, downloader_helper: Any) -> Tuple[str, Any, str]:
+        """在同类型里挑一条能用的：default 优先 → 名字字典序。
+
+        Returns:
+            (配置名, 服务实例, 失败说明)。挑不到时实例为 None，说明里带已配置清单。
+        """
+        try:
+            confs = self._service_confs(downloader_helper)
+        except Exception:  # noqa: BLE001
+            confs = []
+        cands = [c for c in confs
+                 if self._type_match(str(getattr(c, "type", "") or ""), self.downloader_name)
+                 and getattr(c, "enabled", True) is not False]
+        # default 优先；同等情况按名字排，保证每次挑到同一条（避免两轮之间来回跳）
+        cands.sort(key=lambda c: (not bool(getattr(c, "default", False)),
+                                  str(getattr(c, "name", "") or "")))
+        for c in cands:
+            _nm = str(getattr(c, "name", "") or "")
+            _svc = self._svc_by_name(downloader_helper, _nm)
+            if _svc is not None:
+                return _nm, _svc, ""
+        if confs:
+            _lst = "、".join(f"{getattr(c, 'name', '') or '?'}[{getattr(c, 'type', '') or '?'}]"
+                            for c in confs[:6])
+            return "", None, f"（已配置：{_lst}；没有可用的同类型实例）"
+        return "", None, "（MP 里没有已启用的下载器配置）"
 
     def _reconnect_downloader(self) -> bool:
         """★ 强制重连下载器（qB 会话失效返回 403 时自愈）。
@@ -853,7 +952,8 @@ class DownloaderAdapter:
             conf = None
             if DownloaderHelper is not None:
                 try:
-                    conf = DownloaderHelper().get_config(name=self.downloader_name)
+                    # ★ 19.16.58：按**配置名**读（用户可能叫「下载器1」），不是类型名
+                    conf = DownloaderHelper().get_config(name=self.service_name)
                 except Exception:  # noqa: BLE001
                     conf = None
             mapping = getattr(conf, "path_mapping", None) or []
@@ -872,47 +972,6 @@ class DownloaderAdapter:
         except Exception as _e:  # noqa: BLE001
             logger.warning(f"[路径映射] 失败: {_e}")
         return path
-
-    # ★ 19.12.75：文件存在性三态 —— 认领前检查与空壳巡检共用同一口径。
-    FILE_STATE_OK = "ok"
-    FILE_STATE_MISSING = "missing"
-    FILE_STATE_UNKNOWN = "unknown"
-
-    def torrent_file_state(self, torrent: Any) -> str:
-        """判这颗种的**数据是否还在磁盘上**：``ok`` / ``missing`` / ``unknown``。
-
-        为什么不能只看 qB 状态：暂停中的种（静默池全是 paused）qB **不会主动复查文件**，
-        文件被外部删掉后状态照旧 ``pausedUP``、进度照旧 100%，``missingFiles`` 要等到
-        某次 recheck 才会出现（实测 11-11 一次全站 recheck 才一次性爆出 229 颗）。
-
-        两道安全阀（宁可不动，也不能误判成可删）：
-        ① 映射后的路径**连父目录都不存在** → ``unknown``：只可能是路径映射/存储挂载失效；
-        ② 取不到 ``content_path`` 也拼不出路径 → ``unknown``。
-        """
-        if torrent is None:
-            return self.FILE_STATE_UNKNOWN
-        if str(getattr(torrent, "state", "") or "") in ("missingFiles", "error"):
-            return self.FILE_STATE_MISSING
-        raw = str(getattr(torrent, "content_path", "") or "").strip().rstrip("/")
-        if not raw:
-            sp = str(getattr(torrent, "save_path", "") or "").strip().rstrip("/")
-            nm = str(getattr(torrent, "title", "") or "").strip()
-            raw = (sp + "/" + nm) if (sp and nm) else ""
-        if not raw:
-            return self.FILE_STATE_UNKNOWN
-        try:
-            path = self.normalize_path(raw)
-        except Exception:  # noqa: BLE001
-            path = raw
-        try:
-            if os.path.exists(path):
-                return self.FILE_STATE_OK
-            parent = os.path.dirname(path.rstrip("/"))
-            if parent and not os.path.isdir(parent):
-                return self.FILE_STATE_UNKNOWN
-            return self.FILE_STATE_MISSING
-        except Exception:  # noqa: BLE001
-            return self.FILE_STATE_UNKNOWN
 
     def get_torrents(
         self,
@@ -1127,43 +1186,6 @@ class DownloaderAdapter:
                 return host
         _tracker_domain_store(_cache, h, _now, "")
         return ""
-
-    def tracker_domains(self, hash_string: str) -> List[str]:
-        """★ 19.12.54：返回该种子的**全部**有效 announce 域名（保序去重、去前缀）。
-
-        qB 对暂停种的 ``tracker`` 字段常为空，而 ``torrents_trackers`` 的首公告
-        可能是站点**历史域名**：财神实测首 ``tracker.cspt.cc``、次 ``tracker.cspt.top``。
-        旧 ``tracker_domain()`` 只取第一个就 return → 同站判定把它认成外站
-        （26 颗静默种连 ``_adopt_same_site`` 的 matched 都进不去）。
-        同站归属应看「**任一**公告属于本站」，故新增本方法；
-        ``tracker_domain()`` 的语义与缓存结构一律不动，旧调用方零回归。
-        """
-        h = str(hash_string or "").strip().lower()
-        if not h:
-            return []
-        _cache = _tracker_domains_cache()
-        _now = time.time()
-        _hit = _cache.get(h)
-        if _hit and (_now - _hit[0]) < _TRACKER_DOMAIN_TTL:
-            return list(_hit[1])
-        hosts: List[str] = []
-        try:
-            rows = self._qb_call("torrents_trackers", torrent_hash=h) or []
-        except Exception:  # noqa: BLE001
-            rows = []
-        for x in rows:
-            url = str((x or {}).get("url") or "")
-            if not url or url.startswith("**"):
-                continue
-            m = re.search(r"https?://([^/]+)", url)
-            host = (m.group(1) if m else url).lower().split(":")[0]
-            for pre in ("tracker.", "www."):
-                if host.startswith(pre) and len(host) > len(pre) + 3:
-                    host = host[len(pre):]
-            if host and host not in hosts:
-                hosts.append(host)
-        _tracker_domains_store(_cache, h, _now, tuple(hosts))
-        return hosts
 
     def get_torrents_by_tag(self) -> Tuple[Dict[str, List[TorrentInfo]], Optional[str]]:
         """**一次**拉取全部种子，按标签分组返回：tag -> [TorrentInfo]。
@@ -2247,25 +2269,7 @@ class DownloaderAdapter:
                 )
 
         if not hashes:
-            # ★ 19.12.73：``blocked_by`` 终于有内容了。以前这里恒传空串 —— 台账只看得见
-            #   「被拦了」，看不见「被哪条硬保护拦的」（认领 / 手动保留 / 欠 H&R / 库内资产）。
-            #   闸门明细本身是第二遍推导（只对被拦的这几十个算，不影响主流程）。
-            _bby = ""
-            if _blocked:
-                try:
-                    _det = getattr(self, "_delete_gate_detail", None)
-                    _why = _det(list(_blocked)) if callable(_det) else {}
-                    _kinds: List[str] = []
-                    for _v in (_why or {}).values():
-                        _k = str(_v or "").split("（")[0].strip()
-                        if _k and _k not in _kinds:
-                            _kinds.append(_k)
-                    _bby = "/".join(_kinds)[:60]
-                except Exception:  # noqa: BLE001
-                    _bby = ""
-                _bby = _bby or "hard_protect"
-            self._emit_delete_log([], delete_file, reason, source, None, _blocked,
-                                  blocked_by=_bby)
+            self._emit_delete_log([], delete_file, reason, source, None, _blocked)
             return 0, None
 
         # ★★ 11.12.0：删除前「账单直查断言」+「滚动窗口熔断」（独立于闸门推导链，fail-closed）。

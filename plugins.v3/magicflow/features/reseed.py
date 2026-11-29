@@ -407,6 +407,59 @@ class ReSeedMixin:
             })
         return sorted(out, key=lambda x: x["domain"])
 
+    def _reseed_site_options(self) -> List[Dict[str, Any]]:
+        """设置面「铺设站点」候选全集 —— **不看** ``config.sites`` 白名单。
+
+        ★ 2026-11-28 修鸡生蛋：``reseed_status()["sites"]`` 来自 ``_reseed_site_map()``，
+          而后者按 ``config.sites`` 过滤。某站没被勾选过 → 永远进不了 ``sites[]`` →
+          设置面下拉里根本不出现 → 用户没法把它勾上（星陨阁 sid=119、YemaPT sid=109
+          都被这条挡住）。这里按「MP 已配」+「IYUU 表有 sid 或直连预设认这个域」列全，
+          **只供设置面展示**；运行时映射仍走 ``_reseed_site_map()`` 的白名单，行为不变。
+        """
+        out: List[Dict[str, Any]] = []
+        cli = getattr(self, "_iyuu_client", None)
+        cfg = self._reseed_cfg()
+        allow = {str(x).strip().lower() for x in (cfg.get("sites") or []) if str(x).strip()}
+        try:
+            pk = slot_callbacks(self, RESEED_PASSKEY_KEY)[0]()
+            pk = pk if isinstance(pk, dict) else {}
+        except Exception:  # noqa: BLE001
+            pk = {}
+        for row in self._reseed_mp_sites():
+            dom = str(row.get("domain") or "").strip().lower()
+            name = str(row.get("name") or "").strip()
+            if not dom:
+                continue
+            try:
+                mp_id = int(row.get("id") or 0)
+            except (TypeError, ValueError):
+                mp_id = 0
+            sid = 0
+            kind = ""
+            if cli is not None:
+                try:
+                    sid = int(cli.sid_by_domain(dom) or 0)
+                except Exception:  # noqa: BLE001
+                    sid = 0
+            if sid:
+                kind = "iyuu"
+            elif mp_id and _search_presets.resolve(dom):
+                sid = DIRECT_SID_BASE + mp_id
+                kind = "direct"
+            if not sid:
+                continue  # IYUU 未收录且无直连预设（如 musopia.vip）→ 仍不进候选
+            out.append({
+                "sid": sid,
+                "name": name or dom,
+                "domain": dom,
+                "site_id": mp_id,
+                "kind": kind,
+                "passkey_ok": bool(pk.get(str(sid))),
+                # 白名单为空 = 全部启用，此时所有候选都算「已选」
+                "selected": bool(not allow or dom in allow or name.lower() in allow),
+            })
+        return sorted(out, key=lambda x: (x["domain"], x["name"]))
+
     def _reseed_direct_sites(self) -> Dict[int, Dict[str, Any]]:
         """直连搜索站：IYUU 不收录、但我们自己能搜的站（``sites/search_presets.py``）。
 
@@ -924,7 +977,7 @@ class ReSeedMixin:
                     tid = str(r.get("tid") or "").strip()
                     if not sid or not tid:
                         continue
-                    sess.merge(db.RssRow(
+                    _kw: Dict[str, Any] = dict(
                         site_id=sid,
                         tid=tid,
                         title=str(r.get("title") or "")[:500] or None,
@@ -934,7 +987,14 @@ class ReSeedMixin:
                         pub_at=float(r.get("pub_at") or 0.0) or None,
                         created=float(r.get("pub_at") or now) or now,
                         updated=now,
-                    ))
+                    )
+                    # ★ 19.16.56：``size_bytes`` 只在调用方真的给了才写。
+                    #   ``merge`` 会把没给的列写成 None —— RSS 刷新（不带字节数）每轮都会
+                    #   覆盖同名行，若一律写 None，YemaPT 自建索引的字节判据会被每轮
+                    #   RSS 回填擦掉，候选恒 0 且毫无痕迹。
+                    if r.get("size_bytes") is not None:
+                        _kw["size_bytes"] = float(r.get("size_bytes") or 0.0)
+                    sess.merge(db.RssRow(**_kw))
                     n += 1
                 sess.commit()
             return n
@@ -1786,6 +1846,9 @@ class ReSeedMixin:
         sid = int(pair["sid"])
         site_name = str((self._reseed_site_map().get(sid) or {}).get("name") or sid)
         key = pair["key"]
+        # ★ 19.16.56：站内索引（YemaPT 自建目录）来的候选**取种前不知道目标 infohash**，
+        #   日志里拿 `pair["ih"][:8]` 会打出空白。统一用可读标签兜底（不影响任何判定）。
+        _tlabel = str(pair.get("ih") or "")[:8] or f"tid{pair.get('tid')}"
         if self._pv_block_reason(sid) or not self._pv_allow(sid, "reseed", want=1):
             self._log(f"全站辅种:{site_name} PV 预算不足/已封，本轮跳过", "warning")
             return "pv"
@@ -1817,7 +1880,7 @@ class ReSeedMixin:
             #   单独分型：台账写原因、日志写清楚，不再冒充流控。
             self._reseed_ledger_put(key, "fail", f"目标种子不存在:{err}")
             _rlog(f"全站辅种:{site_name} 目标种子不存在（站点回：{err}）"
-                  f" {pair['ih'][:8]}", "warning")
+                  f" {_tlabel}", "warning")
             return "gone"
         except TorrentFetchFlowControl as err:
             self._reseed_ledger_put(key, "fail", f"流控:{err}")
@@ -1836,7 +1899,7 @@ class ReSeedMixin:
             #   「失败 25」而看不到「空内容 12」，排查全靠翻数据库。补日志。
             self._reseed_ledger_put(key, "fail", "空内容")
             _rlog(f"全站辅种:{site_name} 取种空内容（链失效/被站点拦，1 天后重试）"
-                  f" {pair['ih'][:8]}", "warning")
+                  f" {_tlabel}", "warning")
             return "fail"
         try:
             ih2 = str(info_hash(raw) or "").lower()
@@ -1848,7 +1911,7 @@ class ReSeedMixin:
             #   （实测 2026-10-20：HDDolby 那 94 条 miss 大量属此类）。改按 fail（1 天）记。
             self._reseed_ledger_put(key, "fail", "返回内容非种子（疑似限流/登录页/失效链）")
             _rlog(f"全站辅种:{site_name} 取回内容不是种子（疑似限流/登录页/失效链）"
-                  f" {pair['ih'][:8]}", "warning")
+                  f" {_tlabel}", "warning")
             return "fail"
         if ih2 and ih2 in local_index:
             self._reseed_ledger_put(key, "ok", "本机已有")
@@ -1864,7 +1927,7 @@ class ReSeedMixin:
         if not fp or not src_fp or fp != src_fp:
             self._reseed_ledger_put(key, "miss", "特征码不一致")
             self._log(f"全站辅种:{site_name} 特征码不一致，不挂 "
-                      f"{pair['src'][:8]}→{pair['ih'][:8]}", "warning")
+                      f"{pair['src'][:8]}→{_tlabel}", "warning")
             return "mismatch"
         src = local_index.get(pair["src"])
         save_path = str(getattr(src, "save_path", "") or "").strip()
@@ -1892,7 +1955,7 @@ class ReSeedMixin:
         except Exception:  # noqa: BLE001
             gid = ""
         if dry:
-            self._log(f"全站辅种[干跑·已校验]:{site_name} 可挂 {pair['ih'][:8]}（源 {pair['src'][:8]} "
+            self._log(f"全站辅种[干跑·已校验]:{site_name} 可挂 {_tlabel}（源 {pair['src'][:8]} "
                       f"{float(pair.get('src_size') or 0) / 1024 ** 3:.2f}GB）")
             return "would"
         try:
@@ -1907,7 +1970,7 @@ class ReSeedMixin:
             # ★ 19.7.92：err 可能是 None（下载器未回原因）→ 至少把站点/目标/源打全，
             #   否则日志只剩「挂种失败 None」，学校那类「添加后未出现在下载器」没法追。
             self._log(f"全站辅种:{site_name} 挂种失败 {err or '（下载器未回原因）'}"
-                      f"（目标 {pair['ih'][:8]} ← 源 {pair['src'][:8]}）", "warning")
+                      f"（目标 {_tlabel} ← 源 {pair['src'][:8]}）", "warning")
             return "fail"
         self._reseed_ledger_put(key, "ok", "已挂")
         self._reseed_day_bump(sid)
@@ -1956,7 +2019,7 @@ class ReSeedMixin:
                 )
         except Exception:  # noqa: BLE001
             pass
-        self._log(f"全站辅种:{site_name} 挂上「{title}」({pair['ih'][:8]}) ← 源 {pair['src'][:8]} "
+        self._log(f"全站辅种:{site_name} 挂上「{title}」({_tlabel}) ← 源 {pair['src'][:8]} "
                   f"@ {save_path}｜身份 {tag}")
         return "ok"
 
@@ -2000,6 +2063,18 @@ class ReSeedMixin:
             self._reseed_rss_cache_refresh(site_map, quota_per_site=int(catalog or 0))
         except Exception as err:  # noqa: BLE001
             report["errors"].append(f"目录缓存刷新失败:{err}")
+        # ★ 19.16.56：YemaPT 站内索引（IYUU 云端索引里没有它 —— 实测 2253 颗本机种全量
+        #   反查，sid=109 恒 0 行；它又是纯 SPA，采集器抓不到列表）。每轮翻一小段、
+        #   水位持久化，翻完自动转增量。详见 ``features/yema_index.py``。
+        try:
+            _yc = self._yema_index_crawl()
+            if int(_yc.get("pages") or 0):
+                report["yema_pages"] = int(_yc.get("pages") or 0)
+                report["yema_new"] = int(_yc.get("rows") or 0)
+            for _e in (_yc.get("errors") or []):
+                report["errors"].append(f"YemaPT 索引:{_e}"[:160])
+        except Exception as err:  # noqa: BLE001
+            report["errors"].append(f"YemaPT 索引失败:{err}"[:160])
         _st: Dict[str, Any] = {}
         pairs = self._reseed_pairs(cloud, local_index, site_map, stats=_st)
         _base_gb = float(cfg.get("min_size_gb") or 0.0)
@@ -2077,6 +2152,30 @@ class ReSeedMixin:
                       + _search_site_brief(_sst.get("by_site")))
         except Exception as err:  # noqa: BLE001
             report["errors"].append(f"直连搜索失败:{err}"[:160])
+        # ★ 19.16.56：YemaPT 站内索引候选（字节精确匹配）。与云端反查/直连搜索**同格式
+        #   pair**，交给同一个 `_reseed_one` 执行 —— 取链、特征码终判、挂种、记账都不另写。
+        #   它们未经特征码确证（只有体积相等），所以**参与洗牌**、不算 `_lead`。
+        _ytgt = self._yema_index_target()
+        if _ytgt and _ytgt.get("site_id"):
+            try:
+                _yst: Dict[str, Any] = {}
+                _ypairs = self._yema_index_pairs(local_index, int(_ytgt["sid"]),
+                                                 int(_ytgt["site_id"]), stats=_yst)
+                for _k in ("yema_match", "yema_ready"):
+                    if _yst.get(_k) is not None:
+                        report[_k] = int(_yst.get(_k) or 0)
+                if _ypairs:
+                    _have = {p.get("key") for p in pairs}
+                    _add = [p for p in _ypairs if p.get("key") not in _have]
+                    report["yema_pairs"] = len(_add)
+                    pairs = list(pairs[:_lead]) + _add + list(pairs[_lead:])
+                if int(_yst.get("yema_match") or 0):
+                    _rlog(f"全站辅种:YemaPT 索引 本机 {int(_yst.get('yema_local_sizes') or 0)} 种体积"
+                          f" → 目录命中 {int(_yst.get('yema_match') or 0)} 颗 / 可排 "
+                          f"{int(_yst.get('yema_ready') or 0)} 颗（本轮取 "
+                          f"{int(report.get('yema_pairs') or 0)} 颗，取种后按特征码终判）")
+            except Exception as err:  # noqa: BLE001
+                report["errors"].append(f"YemaPT 候选失败:{err}"[:160])
         if not limit:
             # ★ 打乱顺序：否则每轮都从同样前 N 个开始（干跑采样看不到全貌、实挂也总眷顾同一批）。
             #   前 `_lead` 个是直连搜索的已确证命中，保持原序不洗牌。
@@ -2132,17 +2231,25 @@ class ReSeedMixin:
                 # ★ 按站明细：合计看不出「哪站在白跑」，站越多越必须。格式
                 #   `站名 搜词数/命中`，两站都没命中时这一串就是「都白跑」的直接证据。
                 _sfrag += _search_site_brief(rep.get("by_site"))
+            # ★ 19.16.56：YemaPT 自建索引的进展也必须在汇总行里 —— 否则「Index 建到哪了 /
+            #   命中多少 / 为什么 plan 里没有它」全靠翻库，等于没做。
+            _yfrag = ""
+            if int(rep.get("yema_pages") or 0) or int(rep.get("yema_match") or 0):
+                _yfrag = ("｜YemaPT 索引 翻%s页/增%s条 → 体积命中%s 可排%s 本轮取%s"
+                          % (rep.get("yema_pages") or 0, rep.get("yema_new") or 0,
+                             rep.get("yema_match") or 0, rep.get("yema_ready") or 0,
+                             rep.get("yema_pairs") or 0))
             logger.info(
                 "全站辅种:计划 %s / 挂上 %s / 已有 %s / 不一致 %s / 失败 %s / 缺链 %s "
                 "/ 缺PV %s / 流控 %s / 无目录 %s / 种不存在 %s / 干跑 %s / 去重 %s "
-                "/ 体积线拦下 %s（%ss）%s%s"
+                "/ 体积线拦下 %s（%ss）%s%s%s"
                 % (rep.get("plan"), rep.get("ok"), rep.get("have"), rep.get("mismatch"),
                    rep.get("fail"), rep.get("nourl"), rep.get("pv"), rep.get("flow"),
                    rep.get("nosave"), rep.get("gone"), rep.get("would"), rep.get("dup"),
                    rep.get("too_small"), rep.get("duration"),
                    ("｜体积线自动降档 %.3gGB" % rep["min_size_used"])
                    if rep.get("downshift") else "",
-                   _sfrag)
+                   _sfrag, _yfrag)
             )
         except Exception as err:  # noqa: BLE001
             logger.error(f"全站辅种:本轮异常 {err}")
@@ -2160,6 +2267,7 @@ class ReSeedMixin:
         pk = slot_callbacks(self, RESEED_PASSKEY_KEY)[0]()
         pk = pk if isinstance(pk, dict) else {}
         site_map = self._reseed_site_map()
+        site_options = self._reseed_site_options()
         rows = []
         for sid, s in sorted(site_map.items()):
             rows.append({
@@ -2169,7 +2277,33 @@ class ReSeedMixin:
                 "done_today": int(day["sites"].get(str(sid)) or 0),
                 "cap": int(cfg.get("daily") or 0),
                 "passkey_ok": bool(pk.get(str(sid))),
+                "selected": True,
+                "kind": "iyuu" if int(sid) < DIRECT_SID_BASE else "direct",
             })
+        # ★ 2026-11-28 修鸡生蛋：设置面候选带上「没勾选过」的站。
+        #   rows 原本只含白名单内的站 → 前端下拉列不出新站 → 永远没法勾上。
+        #   这里把候选全集并进 sites[]（旧前端不发版也能看到）；selected=false
+        #   的站只是可选项，_reseed_site_map() 仍按白名单执行，运行时行为不变。
+        #   注意：新建任务的默认白名单走 /status.reseed.sites（_reseed_sites），
+        #   与这里的 sites[] 不同源，不受影响。
+        if site_options:
+            by_sid = {int(r["sid"]): r for r in rows}
+            sites_out = []
+            for o in site_options:
+                row = by_sid.get(int(o["sid"]))
+                if row:
+                    row = dict(row)
+                    row["selected"] = o["selected"]
+                else:
+                    row = {
+                        "sid": o["sid"], "name": o["name"], "domain": o["domain"],
+                        "done_today": 0, "cap": int(cfg.get("daily") or 0),
+                        "passkey_ok": o["passkey_ok"], "selected": o["selected"],
+                        "kind": o["kind"],
+                    }
+                sites_out.append(row)
+        else:
+            sites_out = rows
         stat: Dict[str, int] = {}
         for v in ledger.values():
             st = str(v.get("st") or "?")
@@ -2193,6 +2327,8 @@ class ReSeedMixin:
                 "search_available": _search_presets.domains(),
                 # ★ 可选的直连搜索站（不受白名单影响，供设置面下拉）
                 "search_options": self._reseed_search_options(),
+                # ★ 2026-11-28 修鸡生蛋：铺设站点候选全集（不受 sites 白名单过滤）
+                "site_options": site_options,
             },
             "debug": {
                 "client": bool(getattr(self, "_iyuu_client", None)),
@@ -2202,13 +2338,15 @@ class ReSeedMixin:
                 "mapped": len(site_map),
                 "direct_sites": len([s for s in site_map if int(s) >= DIRECT_SID_BASE]),
             },
-            "sites": rows,
+            "sites": sites_out,
             "cloud": {
                 "at": cloud.get("ts") or 0,
                 "hashes": len(cloud.get("hashes") or []),
                 "candidates": sum(len(v or []) for v in (cloud.get("by_hash") or {}).values()),
             },
             "ledger": stat,
+            # ★ 19.16.56：YemaPT 自建索引的进度（IYUU 云端没有它的索引，见 yema_index.py）
+            "yema_index": self.yema_index_status(),
             "last": getattr(self, "_reseed_last", {}),
         }
 

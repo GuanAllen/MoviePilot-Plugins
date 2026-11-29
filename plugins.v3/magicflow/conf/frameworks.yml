@@ -276,7 +276,10 @@ api_channels:
         body: json
       dl:
         path: /torrent/generateDownloadKey.json
-        body: json
+        # ★ 19.16.56 实测：本站 dl 端点只认 **form**（application/x-www-form-urlencoded）。
+        #   原来写 json → 恒回 {"success": false, "showType": 0}（无 errorMessage），
+        #   取链恒空、辅种恒 nourl。form 下返回 {"success":true,"data":"<base64>"}。
+        body: form
         param: id
       hash:
         path: /torrent/fetchTorrentIdWithPiecesHash.json

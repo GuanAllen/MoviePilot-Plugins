@@ -48,6 +48,7 @@ from .features.jobs import JobsMixin
 from .features.notify import NotifyMixin
 from .features.services import ServicesMixin
 from .features.reseed import ReSeedMixin
+from .features.yema_index import YemaIndexMixin
 from .features.reuse import ReuseMixin
 from .features.cleanup import CleanupMixin
 from .features.crossseed import CrossSeedMixin
@@ -82,7 +83,7 @@ from .features.plan import PlanMixin
 from .dupgate import DupGateMixin
 
 
-class MagicFlow(DupGateMixin, CoreMixin, RuntimeMixin, AgentApiMixin, AgentLedgerMixin, PlanMixin, ApiMixin, RescueMixin, SettingsMixin, StatusMixin, TasksMixin, BrushMixin, FormulaMixin, ProtectionMixin, DeleteGateMixin, HrMixin, HrBillsMixin, HrReconcileMixin, YemaHrMixin, AssetsMixin, JobsMixin, NotifyMixin, ServicesMixin, ReuseMixin, ReSeedMixin, CleanupMixin, CrossSeedMixin, TagsMixin, SilentMixin, TransferMixin, RecommendMixin, LiveMixin, ExamMixin, PoolMixin, CloudMixin, SiteOpsMixin, EventsMixin, ActionsMixin, DeckMixin, OnDemandMixin, DebugMixin, RegistryMixin, ClaimMixin, BonusExchangeMixin, RssMixin, CredsMixin, TrendMixin, HealthMixin, EventLogMixin, SiteReportMixin, ReconMixin, ReportViewMixin, MusicGrabMixin, _PluginBase):
+class MagicFlow(DupGateMixin, CoreMixin, RuntimeMixin, AgentApiMixin, AgentLedgerMixin, PlanMixin, ApiMixin, RescueMixin, SettingsMixin, StatusMixin, TasksMixin, BrushMixin, FormulaMixin, ProtectionMixin, DeleteGateMixin, HrMixin, HrBillsMixin, HrReconcileMixin, YemaHrMixin, AssetsMixin, JobsMixin, NotifyMixin, ServicesMixin, ReuseMixin, ReSeedMixin, YemaIndexMixin, CleanupMixin, CrossSeedMixin, TagsMixin, SilentMixin, TransferMixin, RecommendMixin, LiveMixin, ExamMixin, PoolMixin, CloudMixin, SiteOpsMixin, EventsMixin, ActionsMixin, DeckMixin, OnDemandMixin, DebugMixin, RegistryMixin, ClaimMixin, BonusExchangeMixin, RssMixin, CredsMixin, TrendMixin, HealthMixin, EventLogMixin, SiteReportMixin, ReconMixin, ReportViewMixin, MusicGrabMixin, _PluginBase):
     """魔流插件主类。"""
 
     plugin_name = "魔流"

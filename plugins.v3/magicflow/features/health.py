@@ -281,6 +281,32 @@ class HealthMixin:
                 "task_id": "",
             })
 
+        # H9 站点登录凭据过期（★ 19.16.51）：只读 cookie 自带 expires，**零外部请求**
+        #   （H8 已被「MP 已删站」占用，这里另开编号，别撞 key）。
+        #   站点报表里同时展示每站有效期；这里只报需要人去处理的「已过期 / 7 天内到期」。
+        #   unknown（密文 cookie / 其它结构）不报 —— 站点没公开有效期，不能编告警。
+        try:
+            for s in self._list_sites() or []:
+                sid = s.get("id") if isinstance(s, dict) else None
+                if sid in (None, ""):
+                    continue
+                cred = self._cookie_expiry_of(sid, now=now)
+                st = str(cred.get("state") or "")
+                if st not in ("expired", "soon"):
+                    continue
+                name = s.get("name") or s.get("domain") or sid
+                expired = st == "expired"
+                issues.append({
+                    "key": f"H9:{sid}",
+                    "level": "warning" if expired else "info",
+                    "title": f"「{name}」登录凭据{'已过期' if expired else '即将过期'}",
+                    "detail": (f"{cred.get('note') or ''}（站点声明到期 {cred.get('expires_at') or '未知'}）"
+                               "：请重新登录该站并更新 MP 里的 cookie，否则签到 / 考核 / 实时数据都会失败"),
+                    "task_id": "",
+                })
+        except Exception:  # noqa: BLE001
+            pass
+
         issues.sort(key=lambda i: (LEVEL_ORDER.get(str(i.get("level")), 9), str(i.get("title", ""))))
         return issues
 

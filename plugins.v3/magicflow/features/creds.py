@@ -12,10 +12,12 @@
 ★ 展示脱敏；同步是一次显式动作，不在保存时偷偷写 MP。
 """
 
+import base64
+import json
 import re
 import time
-from typing import Any, Dict, List
-from urllib.parse import urlparse
+from typing import Any, Dict, List, Optional
+from urllib.parse import unquote, urlparse
 
 from app.schemas import Response
 
@@ -23,6 +25,10 @@ from ..common import CREDS_KEY, RSS_PASSKEY_KEY
 
 _CRED_FIELDS = ("passkey", "rss_url", "apikey", "template", "uid")
 _SECRET_Q_RE = re.compile(r"(passkey|rssToken|token|apikey|key)=([^&]+)", re.I)
+# ★ 19.16.51：NexusPHP 家族的登录令牌 c_secure_pass=<base64(json)>.<hmac>
+_COOKIE_PASS_RE = re.compile(r"(?:^|;\s*)c_secure_pass\s*=\s*([^;]+)", re.I)
+# 临期阈值：7 天内提醒换 cookie（短效站点曾经出现过 15 分钟的 token）
+COOKIE_SOON_DAYS = 7.0
 
 
 def _mask(value: str, keep: int = 4) -> str:
@@ -82,6 +88,84 @@ class CredsMixin:
     def _cred_record(self, site_id: Any) -> Dict[str, Any]:
         rec = self._creds_all().get(str(site_id))
         return dict(rec) if isinstance(rec, dict) else {}
+
+    # ------------------------------------------------------------ Cookie 有效期（只读、零请求）
+    def _cookie_expiry_of(self, site_id: Any, now: Optional[float] = None) -> Dict[str, Any]:
+        """从 MP 站点 cookie 里读出站点**自己声明**的有效期，不发起任何请求。
+
+        只认 NexusPHP 家族的 ``c_secure_pass=<base64(json)>.<签名>``：payload 形如
+        ``{"user_id":"12886","expires":1827442799}``。解析不出来就如实标 ``unknown``
+        —— cookie 是密文 / 其它结构的站并没有公开有效期，**绝不猜「永不过期」**；
+        `expires` 也只是站点声明，不能反推会话此刻一定还有效（登录态还看站点认不认）。
+
+        state: ``ok``（>7 天） / ``soon``（≤7 天） / ``expired`` / ``none`` / ``unknown``。
+        只回有效期与状态，**不回任何 cookie 原文**。
+        """
+        out: Dict[str, Any] = {
+            "state": "unknown", "expires": None, "expires_at": "",
+            "days_left": None, "source": "", "note": "",
+        }
+        try:
+            site = self._get_site(site_id)
+        except Exception:  # noqa: BLE001
+            site = None
+        if site is None:
+            out["note"] = "站点不存在"
+            return out
+        cookie = (site.get("cookie") if isinstance(site, dict)
+                  else getattr(site, "cookie", "")) or ""
+        cookie = str(cookie).strip()
+        if not cookie:
+            out.update(state="none", note="未配置 cookie（API 鉴权站或仅用 apikey）")
+            return out
+        m = _COOKIE_PASS_RE.search(cookie)
+        if not m:
+            out["note"] = "cookie 非 c_secure_pass 结构，站点未公开有效期"
+            return out
+        # ★ 真机口径（19.16.51 实测）：整串 `base64(json + "." + hmac)` 是一次性编码的，
+        #   不像直觉上的 `base64(json).hmac`。两种形态都认，先试整串再试前半段。
+        raw = unquote(str(m.group(1)).strip())
+        data: Any = None
+        for cand in (raw, raw.split(".", 1)[0]):
+            try:
+                padded = cand + "=" * (-len(cand) % 4)
+                blob = base64.b64decode(padded).decode("utf-8", "ignore")
+                node = json.loads(blob.split(".", 1)[0])
+                if isinstance(node, dict):
+                    data = node
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+        if not isinstance(data, dict):
+            out["note"] = "有效期无法解析（非 JSON 令牌）"
+            return out
+        try:
+            exp = float(data.get("expires") or 0)
+        except (TypeError, ValueError):
+            out["note"] = "令牌未声明有效时间"
+            return out
+        if exp <= 0:
+            out["note"] = "令牌未声明有效期"
+            return out
+        _now = float(now) if now is not None else time.time()
+        #  sane 检查：距今 -1 年 ~ +10 年之外的值不可信（防解析错字段）
+        if exp < _now - 365 * 86400 or exp > _now + 10 * 365 * 86400:
+            out["note"] = "令牌声明的有效期超出可信范围"
+            return out
+        days = (_now - exp) / 86400.0
+        out.update(
+            expires=exp,
+            expires_at=time.strftime("%Y-%m-%d %H:%M", time.localtime(exp)),
+            days_left=round(-days, 1),
+            source="c_secure_pass",
+        )
+        if days > 0:
+            out.update(state="expired", note=f"已过期 {round(days, 1)} 天")
+        elif -days <= COOKIE_SOON_DAYS:
+            out.update(state="soon", note=f"仅剩 {round(-days, 1)} 天")
+        else:
+            out.update(state="ok", note=f"剩余 {round(-days, 1)} 天")
+        return out
 
     # ------------------------------------------------------------ 接口：读
     def get_creds(self) -> Response:

@@ -1082,6 +1082,12 @@ class CoreMixin:
         #   于是「补特征码」停摆 → 音乐种没有 fp → 永远「已下完，待转资源」。
         #   ``tags_watch`` 自己按持久化时间戳判定「够不够一个周期」，重复调用幂等。
         self._tags_bootstrap_async()
+        # ★ 19.16.56：YemaPT 站内目录索引（IYUU 云端索引里没有它）。同样靠「加载后补跑 +
+        #   持久化水位」推进，重载幂等；建完后线程收工，增量交给每轮辅种那两页。
+        #   getattr 兜底：mix-in 未装配（半更新）时不要让 init 直接炸。
+        _yib = getattr(self, "_yema_index_bootstrap_async", None)
+        if _yib is not None:
+            _yib()
         # ★ 静默托管（**常驻 worker**，Master 2026-09-28 06:30）：静默池的负责人——
         #   清理未下完 / 保挂（恢复做种）/ H&R 统一管理 / 辅种校验 / 分拣 / 静默-新超时 / 资产刷新。
         #   常驻（reload 即注册，不随任务增减开关），低频（默认 60min，可用 silent_host_interval_minutes 调）。

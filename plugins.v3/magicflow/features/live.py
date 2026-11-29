@@ -62,11 +62,15 @@ class LiveMixin:
             getattr(site, "name", "") or getattr(site, "domain", "") or f"站点 {site_id}"
         ).strip() or f"站点 {site_id}"
 
-    def _live_sites(self, enabled_only: bool = False, only_site_id: int = 0) -> Dict[int, Dict[str, Any]]:
-        """收集任务涉及的站点(含各任务本地托管数)。
+    def _live_sites(self, enabled_only: bool = False, only_site_id: int = 0,
+                    include_all: bool = False) -> Dict[int, Dict[str, Any]]:
+        """收集站点（含各任务本地托管数）。
 
         - `enabled_only=True`:只取「在跑」的任务（运行中 + 做种中；只有 stopped 跳过），供监控 worker 用，避免打闲置站点。
         - `only_site_id`:只要指定站点(供前端只看当前任务站点)。
+        - `include_all=True`:★ 2026-11-28 —— 站点信息不该跟任务挂钩。除任务站外，
+          把 MP 已配站点全部补进来（`tasks=[]`）。**只给人看的 `/live` 用**；
+          `live_watch` 走 `enabled_only=True`，不因此多打闲置站点。
         """
         out: Dict[int, Dict[str, Any]] = {}
         try:
@@ -119,6 +123,32 @@ class LiveMixin:
                 out[sid] = {
                     "site_id": sid,
                     "site_name": _name,
+                    "local_managed": 0,
+                    "has_running": False,
+                    "tasks": [],
+                }
+        # ★ 2026-11-28：只要 MP 里有这个站，/live 就该有它 —— 不再要求「有魔流任务」。
+        #   无任务的站 `tasks=[]`、`local_managed=0`，实时数据交给采集层按 sid 直取。
+        if include_all:
+            try:
+                all_sites = self._list_sites() or []
+            except Exception:  # noqa: BLE001
+                all_sites = []
+            for s in all_sites:
+                try:
+                    sid = int((s or {}).get("id") or 0)
+                except (TypeError, ValueError):
+                    sid = 0
+                if not sid:
+                    continue
+                if only_site_id and sid != int(only_site_id):
+                    continue
+                if sid in out:
+                    continue
+                name = str((s or {}).get("name") or (s or {}).get("domain") or "").strip()
+                out[sid] = {
+                    "site_id": sid,
+                    "site_name": name or self._live_site_name(sid),
                     "local_managed": 0,
                     "has_running": False,
                     "tasks": [],
@@ -507,7 +537,8 @@ class LiveMixin:
         _fresh = bool(fresh or block) and not _bounded
         # ★ 19.11.19：真值读 = 阻塞 + 绕过 TTL 缓存（见 docstring）
         _force = bool(force) or _fresh
-        sites = self._live_sites(only_site_id=int(site_id or 0))
+        # ★ 2026-11-28：/live 覆盖 MP 全部已配站点（无任务的站也列），不再只认任务站。
+        sites = self._live_sites(only_site_id=int(site_id or 0), include_all=True)
         if _fresh or _bounded:
             # ★ 19.2.1：真抓路径不排队后台预热 —— 本次同步 get 已是真值，
             #   再触发 request_refresh 会对同站并发双抓 / 双计 PV。
@@ -517,7 +548,7 @@ class LiveMixin:
             # ★ 19.2.0：非阻塞预热 —— 覆盖所有任务站点（含本次请求的那一个）。
             #   warm_all 自带 live_warm_ts 节流（默认 300s），不会把站点打爆。
             try:
-                warm = self._live.warm_all(list(self._live_sites().keys()))
+                warm = self._live.warm_all(list(self._live_sites(include_all=True).keys()))
             except Exception as err:  # noqa: BLE001
                 warm = {"error": str(err)}
         rows: List[Dict[str, Any]] = []
@@ -536,6 +567,8 @@ class LiveMixin:
                     "rates": snap.get("rates") or {},
                     "alerts": snap.get("alerts") or [],
                     "level": snap.get("level") or "ok",
+                    # ★ 19.16.51：站点报表里的登录凭据有效期（零请求、不回 cookie 原文）
+                    "credential": self._cookie_expiry_of(sid),
                 }
             )
         return Response(

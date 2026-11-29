@@ -300,7 +300,8 @@ _API_CHANNELS_FALLBACK: Dict[str, Any] = {
         "endpoints": {
             "profile": {"path": "/user/fetchBasicInfo.json", "body": "json"},
             "list": {"path": "/torrent/fetchOpenTorrentList.json", "body": "json"},
-            "dl": {"path": "/torrent/generateDownloadKey.json", "body": "json", "param": "id"},
+            # ★ 19.16.56：dl 必须走 form —— JSON body 恒回 success:false（实测），取链恒空。
+            "dl": {"path": "/torrent/generateDownloadKey.json", "body": "form", "param": "id"},
             "hash": {"path": "/torrent/fetchTorrentIdWithPiecesHash.json", "body": "json"},
         },
         "dl_url": "https://www.yemapt.org/api/torrent/download1?token={key}",
@@ -310,6 +311,8 @@ _API_CHANNELS_FALLBACK: Dict[str, Any] = {
 
 DEFAULT_PAGE = "/index.php"
 LEECH_PAGE = "/getusertorrentlist.php?type=leeching&userid={uid}"
+# ★ 19.16.53：新版 NexusPHP 把「正在下载」挪到 AJAX 端点（老 getusertorrentlist.php 返回 404）。
+LEECH_PAGE_AJAX = "/getusertorrentlistajax.php?type=leeching&userid={uid}"
 LEECH_PAGE_ALT = "/userdetails.php?id={uid}"
 
 
@@ -1471,22 +1474,47 @@ class SiteView:
             v = dict(cached.value)
             v["cached"] = True
             return v
-        page = LEECH_PAGE.format(uid=int(uid))
-        res = self.page(page, kind="leeching", ttl=ttl, force=force)
+        # ★ 19.16.53：依次试 老端点 → AJAX 端点 → 详情页兜底。
+        #   老端点 404 / 空表都不再直接判失败；只有「全部端点 HTTP 都失败」才算失败。
+        #   有任一端点 200 且空表 = 站点确实没有下载任务（正常返回 rows=[]）。
+        pages = (
+            LEECH_PAGE.format(uid=int(uid)),
+            LEECH_PAGE_AJAX.format(uid=int(uid)),
+            LEECH_PAGE_ALT.format(uid=int(uid)),
+        )
         rows: List[Dict[str, Any]] = []
-        if res.ok:
-            rows = parse_leeching_rows(res.text)
-        if res.ok and not rows:
-            alt = LEECH_PAGE_ALT.format(uid=int(uid))
-            res2 = self.page(alt, kind="leeching", ttl=ttl, force=force)
-            if res2.ok:
-                rows = parse_leeching_rows(res2.text)
-                if rows:
-                    page = alt
-        if not res.ok and not rows:
-            return {"ok": False, "error": res.error, "uid": int(uid), "pv_limited": res.pv_limited}
-        out = {"ok": True, "uid": int(uid), "page": page, "rows": rows, "cache_hit": bool(res.cached), "at": time.time()}
-        self._c.facts.put_cached("site", f"{self.sid}|leeching", out, ttl, source=f"site:{self.sid}:{page}", cost=res.cost)
+        page = pages[0]
+        first = None
+        any_ok = False
+        pv_limited = False
+        last_err = ""
+        cost = 0
+        for cand in pages:
+            r = self.page(cand, kind="leeching", ttl=ttl, force=force)
+            if first is None:
+                first = r
+            cost += int(r.cost or 0)
+            if r.pv_limited:
+                pv_limited = True
+                last_err = r.error
+                break
+            if r.ok:
+                any_ok = True
+                got = parse_leeching_rows(r.text)
+                if got:
+                    rows = got
+                    page = cand
+                    break
+            else:
+                last_err = r.error
+        res = first
+        if not any_ok and not rows:
+            return {"ok": False, "error": last_err or "下载中列表端点均不可用",
+                    "uid": int(uid), "pv_limited": pv_limited}
+        out = {"ok": True, "uid": int(uid), "page": page, "rows": rows,
+               "cache_hit": bool(res.cached) if res else False, "at": time.time()}
+        self._c.facts.put_cached("site", f"{self.sid}|leeching", out, ttl,
+                                 source=f"site:{self.sid}:{page}", cost=cost)
         return dict(out)
 
     def signin_page(self, *, force: bool = False) -> Fetched:

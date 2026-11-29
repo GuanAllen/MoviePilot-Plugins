@@ -144,9 +144,15 @@ def _to_float(raw: Optional[str]) -> Optional[float]:
 # ★ 19.10.47：还有站点**自造货币名**（蟹黄堡 crabpt.vip 叫「蟹币值」，
 #   原文「你当前每小时能获取 131.273 个蟹币值 (A = 1542.7)」）——
 #   硬编码词表永远追不上站点改名，故追加一条通用形状「N 个汉字 + 值」兜底。
-_CUR_WORDS = r"魔力值|金元宝|元宝|魔力|金币|银币|积分|煤块|Karma"
+# ★ 19.16.55：不再靠「加词表」适配新币种（19.16.54 为「星焱」加词只是打补丁，
+#   下一个自造币名还得再发一版）。在**强句式**里币名是被句式框死的：
+#   「你当前每小时能获取116.46个星焱 (A = 2691.9)」——「个」后面到「(A =」之前的
+#   那段就是币名，长什么样都不影响解析。故新增 _CUR_ANY，只用于强句式；
+#   词表 +「N个汉字+值」保留给「合计<币名>」这类弱锚点，避免把普通汉字误当币名。
+_CUR_WORDS = r"魔力值|金元宝|元宝|魔力|金币|银币|积分|煤块|Karma|星焱"
 _CUR_GENERIC = r"[\u4e00-\u9fa5]{1,6}值"
 _CUR = rf"(?:{_CUR_WORDS}|{_CUR_GENERIC})"
+_CUR_ANY = r"[\u4e00-\u9fa5A-Za-z]{1,10}"
 
 # 顶部状态栏的货币单位可能**不带「值」**（「蟹币值(131.27蟹币/小时)」的左值是「蟹币」）
 _CUR_UNIT = rf"(?:{_CUR_WORDS}|[\u4e00-\u9fa5]{{1,6}})"
@@ -167,7 +173,7 @@ _TABLE_ANCHOR_ALT = re.compile(r"(?:获取|获得)(?:到)?(?:的)?\s*[\u4e00-\u9
 #   三级优先：表头「合计<货币>」最权威 → 「每小时能获取 N 个<货币>」→ 顶部状态栏「<货币>(N/h)」。
 _CUR_NAME_ANCHOR = re.compile(rf"合计\s*({_CUR})")
 _CUR_NAME_HOURLY = re.compile(
-    rf"当前每小时[能可]?\s*(?:获取|获得)\s*[\d,.]+\s*个\s*({_CUR})"
+    rf"当前每小时[能可]?\s*(?:获取|获得)\s*[\d,.]+\s*个\s*({_CUR_ANY})"
 )
 # ★ 19.12.8：上面三条都要求币名**以「值」结尾或落在词表里**，遇到自造名字就集体落空。
 #   高清杜比(uhddolby.com) 自称「鲸币」——不在词表、也不带「值」，三条全 None，
@@ -369,7 +375,7 @@ def parse_nexusphp_formula(html_text: str) -> FormulaCapture:
     m = re.search(r"做种数最多计\s*(\d+)\s*个", text)
     if m:
         extra["seeding_count_cap"] = int(m.group(1))
-    m = re.search(rf"([\d.]+)\s*个{_CUR}\s*\*\s*你的做种数", text)
+    m = re.search(rf"([\d.]+)\s*个{_CUR_ANY}\s*\*\s*你的做种数", text)
     if m:
         extra["per_torrent_flat"] = _to_float(m.group(1))
     # 时魔：「你当前每小时能获取15个魔力值 (A = 59.7，每小时魔力详情)」
@@ -378,7 +384,7 @@ def parse_nexusphp_formula(html_text: str) -> FormulaCapture:
     #   - 括号：半角 ( ) 或全角 （ ）
     #   - A 值之后允许任意非括号字符（如「，每小时魔力详情」）再到右括号
     m = re.search(
-        rf"当前每小时[能可]?\s*(?:获取|获得)\s*([\d,.]+)\s*个{_CUR}\s*[（(]\s*A\s*=\s*([\d,.]+)[^)）]*[)）]",
+        rf"当前每小时[能可]?\s*(?:获取|获得)\s*([\d,.]+)\s*个{_CUR_ANY}\s*[（(]\s*A\s*=\s*([\d,.]+)[^)）]*[)）]",
         text,
     )
     if m:
@@ -386,7 +392,7 @@ def parse_nexusphp_formula(html_text: str) -> FormulaCapture:
         extra["current_a"] = _to_float(m.group(2))
     else:
         # 兜底：顶部状态栏「魔力值(15魔力/小时)」/「蟹币值(131.27蟹币/小时)」
-        m2 = re.search(rf"{_CUR}\s*[（(]\s*([\d,.]+)\s*{_CUR_UNIT}\s*/\s*小时\s*[)）]", text)
+        m2 = re.search(rf"{_CUR_ANY}\s*[（(]\s*([\d,.]+)\s*{_CUR_UNIT}\s*/\s*小时\s*[)）]", text)
         if m2:
             extra["current_bonus_per_hour"] = _to_float(m2.group(1))
 

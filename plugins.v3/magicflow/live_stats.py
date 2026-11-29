@@ -60,6 +60,8 @@ PV_LIMIT_MARKERS = ("访问次数已达上限", "访问次数已达", "今日访
 PV_BLOCK_GRACE = 600.0
 # 「正在下载」列表页（NexusPHP 通用，带促销标记）
 LEECH_PAGE = "/getusertorrentlist.php?type=leeching&userid={uid}"
+# ★ 19.16.53：新版 NexusPHP 把列表挪到 AJAX 端点，老 getusertorrentlist.php 返回 404
+LEECH_PAGE_AJAX = "/getusertorrentlistajax.php?type=leeching&userid={uid}"
 # 回退页：站点没getusertorrentlist 时用 userdetails 的「当前下载」表
 LEECH_PAGE_ALT = "/userdetails.php?id={uid}"
 # 正在下载列表的缓存（秒）—— 只在告警时抓，抓完短缓存避免连环请求
@@ -101,8 +103,12 @@ EXAM_WINDOW_RE = re.compile(
 )
 EXAM_ITEM_RE = re.compile(
     r"指标\s*(\d)\s*[:：]\s*(.+?)\s*[,，]\s*要求\s*[:：]\s*(.+?)\s*[,，]\s*"
-    r"当前\s*[:：]\s*(.+?)\s*[,，]\s*结果\s*[:：]\s*(通过|未通过)"
+    r"当前\s*[:：]\s*(.+?)\s*[,，]\s*结果\s*[:：]\s*"
+    r"(未通过|通过|未完成|已完成|未达标|达标|完成)"
 )
+# ★ 19.16.52：站点结果词不统一——音乐乌托邦写「完成！/未完成！」，也有站点写「达标/未达标」。
+#    长词放前面避免前缀抢匹配；pass 判定改为查词集，不再只认「通过」。
+_EXAM_PASS_WORDS = {"通过", "已完成", "完成", "达标"}
 # ★ 站点实际写的是「17天21小时」（有「小」）——旧正则写成 `\d+\s*时` 永远匹配不上，PT时间这类简版考核一直解析不出来
 EXAM_LEFT_RE = re.compile(r"离新人考核结束还有\s*(\d+)\s*天\s*(\d+)\s*小?时")
 # 简版（PT时间等）：`上传： 已通过` / `下载： 未通过` / `魔力: 已通过`（标签可能不带「量/值」）
@@ -391,12 +397,17 @@ def parse_exam(raw: Any) -> Optional[Dict[str, Any]]:
     两种版式都吃：
     1) 4 指标表：`名称：X | 时间：A ~ B` + `指标N：标签, 要求：R, 当前：C, 结果：通过/未通过`；
     2) 简版：`离新人考核结束还有 X天Y时` + `上传量：已通过` 这类逐项。
+
+    ★ 19.16.52：结果词兼容「完成！/未完成！/达标/未达标」；
+    区块识别不再依赖「考核」二字（星陨阁叫「三年练气」）。
     解析不出返回 None（不猜）。
     """
     text = _to_text(raw)
-    if "考核" not in text:
-        return None
     flat = re.sub(r"\s*\n\s*", " ", text)
+    # ★ 19.16.52：星陨阁考核名「三年练气」整页无「考核」二字 → 旧硬门直接漏判。
+    #    改为「有名称+时间窗口 或 有指标行」即视为考核区块，不再依赖「考核」字面。
+    if not EXAM_WINDOW_RE.search(flat) and not EXAM_ITEM_RE.search(flat) and "考核" not in text:
+        return None
     out: Dict[str, Any] = {
         "name": "",
         "start": "",
@@ -417,7 +428,7 @@ def parse_exam(raw: Any) -> Optional[Dict[str, Any]]:
             "label": mm.group(2).strip(),
             "req": mm.group(3).strip(),
             "cur": mm.group(4).strip(),
-            "pass": mm.group(5) == "通过",
+            "pass": mm.group(5) in _EXAM_PASS_WORDS,
             "req_num": req_v,
             "cur_num": cur_v,
             "unit": unit,
@@ -845,23 +856,36 @@ class LiveStats:
             res = {"ok": False, "error": "未解析出 uid"}
             self._leech[key] = (now, res)
             return dict(res)
-        page = LEECH_PAGE.format(uid=int(uid))
-        text, err, status = self._get_text(site_id, page)
+        # ★ 19.16.53：依次试 老端点 → AJAX 端点 → 详情页兜底；老端点 404 不再直接判失败。
+        #   kind 口径沿用原实现：前两个走 live，详情页走 leeching（避免改动 PV 配额分类）。
+        pages = (
+            (LEECH_PAGE.format(uid=int(uid)), "live"),
+            (LEECH_PAGE_AJAX.format(uid=int(uid)), "live"),
+            (LEECH_PAGE_ALT.format(uid=int(uid)), "leeching"),
+        )
         rows: List[Dict[str, Any]] = []
-        if not err:
-            rows = parse_leeching_rows(text)
-        if not rows and not err:
-            # 回退：站点可能没有 getusertorrentlist，改用 userdetails.php 的「当前下载」表
-            alt = LEECH_PAGE_ALT.format(uid=int(uid))
-            text2, err2, _st2 = self._get_text(site_id, alt, kind="leeching")
-            if not err2:
-                rows = parse_leeching_rows(text2)
-                if rows:
-                    page = alt
-        if err and not rows:
-            if "访问次数已达上限" in str(err):
-                self._pv_block_site(int(site_id), str(err))
-            res = {"ok": False, "error": err, "uid": int(uid), "pv_limited": "访问次数已达上限" in str(err)}
+        page = pages[0][0]
+        any_ok = False
+        last_err = ""
+        status = 0
+        for cand, kind in pages:
+            txt, err2, status = self._get_text(site_id, cand, kind=kind)
+            if err2:
+                last_err = err2
+                if "访问次数已达上限" in str(err2):
+                    break
+                continue
+            any_ok = True
+            got = parse_leeching_rows(txt)
+            if got:
+                rows = got
+                page = cand
+                break
+        if not any_ok and not rows:
+            if "访问次数已达上限" in str(last_err):
+                self._pv_block_site(int(site_id), str(last_err))
+            res = {"ok": False, "error": last_err or "下载中列表端点均不可用", "uid": int(uid),
+                   "pv_limited": "访问次数已达上限" in str(last_err)}
             self._leech[key] = (now, res)
             return dict(res)
         res = {
