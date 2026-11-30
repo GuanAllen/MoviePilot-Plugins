@@ -2161,8 +2161,20 @@ class CoreMixin:
         为什么搬走：本方法被 84 处跨文件调用，而 core.py 自己一次都不调 —— 基础设施
         寄居在服务层。实现搬到 ``downloader_ops.acquire`` 后归属明确，四个删除闸门
         只有一份实现；**调用点无需改动**（49 个 mixin 继续用 ``self._get_downloader()``）。
+
+        ★ 19.16.61 全局下载器：一旦用户在「设置 → 默认下载器」定死了一条，所有调用点
+        （含任务级 ``task.downloader``、点播尾段的无参默认、内建任务的「所有下载器」、
+        ``dutyops`` 写死的 qbittorrent、dlops 的暂停/恢复）**一律忽略传入值**，统一用这条。
+        这是「全局定死」的唯一落地口 —— 160 个调用点都经过这里，改一处即全链路跟随，
+        不必逐处改旁路。未定死（defaults.downloader 为空）时保持旧行为，单下载器用户无感。
+
+        ``acquire`` 内部 ``_adopt`` 会把配置名对齐成真实 type（qbittorrent/transmission），
+        所以这里传入配置名（如「刷流下载器」）也能走到正确的加种/限速分支。
         """
         self._ensure_add_audit_hook()
+        _pinned = str((getattr(self, "_defaults", {}) or {}).get("downloader") or "").strip()
+        if _pinned:
+            downloader_name = _pinned
         return downloader_ops.acquire(self, downloader_name)
 
     def _ensure_add_audit_hook(self) -> None:

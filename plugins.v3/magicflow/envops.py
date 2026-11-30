@@ -163,13 +163,18 @@ def hd_api_base(site: Any = None, domain: str = "") -> str:
 
 
 def list_downloaders(host: Any) -> List[Dict[str, Any]]:
-    """列出可选下载器（MP 已配置的下载器名；一个都取不到就给出两个常见项兜底）。"""
+    """列出可选下载器（MP 已配置的下载器名；一个都取不到才给两个常见项兜底）。
+
+    ★ 19.16.61：真实配置与兜底项必须可区分 —— 前端「多个下载器」弹窗只在**真实配置
+    > 1** 时触发。若沿用旧的「取不到就塞两个假项」，单下载器 / SDK 暂未就绪的机器会
+    被误判成「多个」而误弹。故真实项带 ``real=True``，兜底项不带。
+    """
     out: List[Dict[str, Any]] = []
     try:
         from app.sdk.services import DownloaderHelper
         configs = DownloaderHelper().get_configs() or {}
         for name in configs.keys():
-            out.append({"title": str(name), "value": str(name)})
+            out.append({"title": str(name), "value": str(name), "real": True})
     except Exception as err:  # noqa: BLE001
         log(f"列出下载器失败: {err}", "error")
     if not out:

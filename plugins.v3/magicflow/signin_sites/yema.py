@@ -25,6 +25,23 @@ def _json(res: Any) -> Dict[str, Any]:
         return {}
 
 
+def _auth_error(payload: Dict[str, Any]) -> str:
+    """未登录/登录态失效判据（HTTP 恒 200，真值在 body 里）。
+
+    ★ 19.16.63：站点鉴权失效的典型形态是
+    ``{"success":false,"showType":2,"errorMessage":"","errorCode":400}``
+    ——与 ``sites/formula_fetch.py`` 的判据同口径。旧版这里只认 ``success`` /
+    ``errorMessage`` 含「已签」，读不到就兜底 ``res.status_code``，于是把一个
+    401 语义的响应报成「签到结果：200」，既误导又不会触发 Cookie 刷新。
+    """
+    if payload.get("success"):
+        return ""
+    code = str(payload.get("errorCode") or "")
+    if code in ("400", "401", "403") or payload.get("showType") == 2:
+        return "登录态失效（Cookie 可能已过期）"
+    return ""
+
+
 class YemaPT(_ISiteSigninHandler):
     """
     YemaPT 签到（openApi 通道 + Altcha 人机验证）
@@ -67,6 +84,9 @@ class YemaPT(_ISiteSigninHandler):
             return False, f"签到失败：{err}"
         if st is not None:
             sj = _json(st)
+            auth = _auth_error(sj)
+            if auth:
+                return False, f"签到失败：{auth}，请在 MP 站点设置里更新 Cookie"
             if sj.get("success") and ((sj.get("data") or {}).get("checkedInToday")):
                 return True, "今日已签到"
 
@@ -103,6 +123,9 @@ class YemaPT(_ISiteSigninHandler):
         rj = _json(res)
         if rj.get("success"):
             return True, "签到成功"
+        auth = _auth_error(rj)
+        if auth:
+            return False, f"签到失败：{auth}，请在 MP 站点设置里更新 Cookie"
         emsg = str(rj.get("errorMessage") or "")
         if "已签" in emsg:
             return True, "今日已签到"
@@ -115,8 +138,12 @@ class YemaPT(_ISiteSigninHandler):
             res = self._req(site_info).get_res(urljoin(str(site_info.get("url") or ""), "api/user/profile"))
         except Exception as err:  # noqa: BLE001
             return False, f"模拟登录失败：{err}"
-        if res is not None and _json(res).get("success"):
-            return True, "模拟登录成功"
         if res is not None:
+            rj = _json(res)
+            if rj.get("success"):
+                return True, "模拟登录成功"
+            auth = _auth_error(rj)
+            if auth:
+                return False, f"模拟登录失败：{auth}，请在 MP 站点设置里更新 Cookie"
             return False, f"模拟登录失败，状态码：{res.status_code}"
         return False, "模拟登录失败，无法打开网站"

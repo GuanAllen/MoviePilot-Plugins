@@ -873,24 +873,61 @@ class DownloaderAdapter:
     def _resolve_same_type(self, downloader_helper: Any) -> Tuple[str, Any, str]:
         """在同类型里挑一条能用的：default 优先 → 名字字典序。
 
+        ★ 19.16.59：主路径改用 SDK 稳定面 ``get_services(type_filter=...)``（见
+        ``app.sdk.services.DownloaderHelper``）。它按类型直接返回 ``{name: ServiceInfo}``，
+        ServiceInfo 自带 instance/type/config —— 插件不必再自己枚举 ``get_configs``、
+        模糊匹配 ``conf.type``、按名二次 ``get_service``（那三样都是 MP 内部结构，不承诺稳定，
+        也是 19.16.58 那套四段手写遍历的由来）。仅当宿主没有该 API 时退回旧遍历，保 v2 兼容。
+
         Returns:
             (配置名, 服务实例, 失败说明)。挑不到时实例为 None，说明里带已配置清单。
         """
+        # (配置名, ServiceInfo, 该条配置) —— config 仅用于 default 排序
+        cands: List[Tuple[str, Any, Any]] = []
+        sdk_ok = False
+        try:
+            raw = downloader_helper.get_services(type_filter=self.downloader_name)
+            sdk_ok = isinstance(raw, dict)  # 真 SDK 返回 dict；老宿主没这方法会 AttributeError
+            if sdk_ok:
+                for _nm, _svc in raw.items():
+                    if not _nm or _svc is None:
+                        continue
+                    # get_services 只列已启用且实例就绪的，这里再兜一层防老实现差异
+                    if getattr(_svc, "instance", None) is None:
+                        continue
+                    _conf = getattr(_svc, "config", None)
+                    if _conf is not None and getattr(_conf, "enabled", True) is False:
+                        continue
+                    cands.append((str(_nm), _svc, _conf))
+        except (AttributeError, TypeError):  # 老宿主无 get_services / 签名不同
+            pass
+
+        if not sdk_ok:
+            # ---- 旧遍历兜底（v2 / 无 get_services 的宿主）：行为与 19.16.58 完全一致 ----
+            try:
+                confs = self._service_confs(downloader_helper)
+            except Exception:  # noqa: BLE001
+                confs = []
+            for c in confs:
+                if not self._type_match(str(getattr(c, "type", "") or ""), self.downloader_name):
+                    continue
+                if getattr(c, "enabled", True) is False:
+                    continue
+                _nm = str(getattr(c, "name", "") or "")
+                _svc = self._svc_by_name(downloader_helper, _nm)
+                if _svc is not None:
+                    cands.append((_nm, _svc, c))
+
+        # default 优先；同等情况按名字排，保证每次挑到同一条（避免两轮之间来回跳）
+        cands.sort(key=lambda x: (not bool(getattr(x[2], "default", False)), x[0]))
+        if cands:
+            return cands[0][0], cands[0][1], ""
+
+        # 都没有 —— 文案带清单（从 get_configs 取，与命中路径无关）
         try:
             confs = self._service_confs(downloader_helper)
         except Exception:  # noqa: BLE001
             confs = []
-        cands = [c for c in confs
-                 if self._type_match(str(getattr(c, "type", "") or ""), self.downloader_name)
-                 and getattr(c, "enabled", True) is not False]
-        # default 优先；同等情况按名字排，保证每次挑到同一条（避免两轮之间来回跳）
-        cands.sort(key=lambda c: (not bool(getattr(c, "default", False)),
-                                  str(getattr(c, "name", "") or "")))
-        for c in cands:
-            _nm = str(getattr(c, "name", "") or "")
-            _svc = self._svc_by_name(downloader_helper, _nm)
-            if _svc is not None:
-                return _nm, _svc, ""
         if confs:
             _lst = "、".join(f"{getattr(c, 'name', '') or '?'}[{getattr(c, 'type', '') or '?'}]"
                             for c in confs[:6])

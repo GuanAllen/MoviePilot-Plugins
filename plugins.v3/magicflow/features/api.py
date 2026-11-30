@@ -90,6 +90,7 @@ _ROUTES = (
     ("/creds", "get_creds", "GET", "凭据中心:passkey / apikey / rss 状态(脱敏)"),
     ("/creds/save", "save_cred", "POST", "凭据中心:保存/清除某站某字段"),
     ("/creds/sync", "sync_creds_to_mp", "POST", "凭据中心:一键写入 MP 站点 rss/apikey(需 confirm=1)"),
+    ("/site/login", "site_login", "POST", "手动登录站点更新 Cookie:账号密码走 body 不落库,Altcha 自动解 PoW / NexusPHP 自动识别图形码后写回(需 confirm=1;缺省干跑)"),
     ("/rescue", "rescue", "GET,POST", "死种补源：停滞欠 H&R 的种从他站无 H&R 站补下同 Release(action=scan 只读预览 / apply 执行需 confirm=1)"),
 
     # ── 站点诊断（能力 / 魔力公式 / 魔力兑换）（3 条）
