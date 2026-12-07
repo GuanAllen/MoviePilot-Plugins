@@ -18,7 +18,7 @@ from urllib.parse import urlparse
 
 from app.schemas import Response
 
-from ..common import RUN_MODE_STOPPED, enabled_of_run_mode, run_mode_of
+from ..common import RUN_MODE_RUNNING, RUN_MODE_STOPPED, enabled_of_run_mode, run_mode_of
 
 SITE_OFFLINE_KEY = "site_offline_v1"     # { "<site_id>": {site_id, domain, name, since, reason, prev_modes} }
 _BILL_ALIVE = ("pending", "active", "breached")
@@ -221,7 +221,9 @@ class SiteOfflineMixin:
                 if mode != RUN_MODE_STOPPED:
                     prev_modes[tid] = mode
                 else:
-                    prev_modes[tid] = str(old_prev.get(tid) or mode)
+                    # ★ 19.17.27：任务本来就已经停着（上一次下线没恢复干净）时，别把
+                    #   stopped 当「原运行状态」存下来 —— 存空串（未知），恢复时回落 running。
+                    prev_modes[tid] = str(old_prev.get(tid) or '')
                 if mode != RUN_MODE_STOPPED:
                     t.run_mode = RUN_MODE_STOPPED
                     t.enabled = False
@@ -269,6 +271,13 @@ class SiteOfflineMixin:
             }
             self._save_offline_map(m)
             self._invalidate_options_cache()
+            # ★ 19.17.27：任务状态是「结构性变更」，必须丢 /status 旧快照，
+            #   否则前端仍显示下线前的任务状态（恢复后同样处理）。
+            try:
+                if callable(getattr(self, '_invalidate_summary', None)):
+                    self._invalidate_summary(drop=True)
+            except Exception:  # noqa: BLE001
+                pass
             return Response(success=True, message=(
                 f'{name} 已下线：停用任务 {len(prev_modes)} 个、遣散种子 {settled} 个、'
                 f'作废 H&R 账单 {voided} 条（配置与种子均保留）'), data={
@@ -295,12 +304,30 @@ class SiteOfflineMixin:
             if not rec:
                 return Response(success=False, message='该站未处于下线状态')
             restored = 0
-            for tid, mode in (rec.get('prev_modes') or {}).items():
+            skipped = 0
+            modes: Dict[str, str] = dict(rec.get('prev_modes') or {})
+            # ★ 19.17.27 兜底：旧记录可能漏项或为空（下线时任务本来就停着，prev 改记空串）。
+            #   把该站现有任务全部纳入；状态未知或 stopped 一律按「恢复运行」处理 ——
+            #   「站点上线」的语义就是把该站调度还回来；真要停用，上线后再单独停。
+            try:
+                for t in list(getattr(self, '_task_configs', {}).values()):
+                    if str(getattr(t, 'site_id', '')) != sid:
+                        continue
+                    tid = str(getattr(t, 'id', '') or '')
+                    if tid and tid not in modes:
+                        modes[tid] = ''
+            except Exception as err:  # noqa: BLE001
+                self._log(f'恢复站点时枚举任务失败：{err}', 'warning')
+            for tid, mode in modes.items():
                 t = self._get_task_config(str(tid)) if callable(getattr(self, '_get_task_config', None)) else None
                 if not t:
+                    skipped += 1
                     continue
-                t.run_mode = str(mode or 'running')
-                t.enabled = enabled_of_run_mode(t.run_mode)
+                want = str(mode or '').strip()
+                if not want or want == RUN_MODE_STOPPED:
+                    want = RUN_MODE_RUNNING
+                t.run_mode = want
+                t.enabled = enabled_of_run_mode(want)
                 restored += 1
             if restored:
                 try:
@@ -310,7 +337,16 @@ class SiteOfflineMixin:
                     self._log(f'恢复站点后刷新调度失败：{err}', 'warning')
             self._save_offline_map(m)
             self._invalidate_options_cache()
+            try:
+                if callable(getattr(self, '_invalidate_summary', None)):
+                    self._invalidate_summary(drop=True)
+            except Exception:  # noqa: BLE001
+                pass
             name = str((rec or {}).get('name') or sid)
+            try:
+                self._log(f'站点上线：{name} 任务恢复 {restored} 个（未找到 {skipped} 个）', 'info')
+            except Exception:  # noqa: BLE001
+                pass
             return Response(success=True,
                             message=f'{name} 已恢复上线（任务恢复 {restored} 个；H&R 账单需自行复核）')
         except Exception as err:  # noqa: BLE001
