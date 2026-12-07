@@ -35,6 +35,9 @@ from ..common import (
     CLAIM_INTERVAL_SEC,
     CLAIM_LEDGER_KEY,
     CLAIM_PROFILE_KEY,
+    CLAIM_PREWARM_AGE,
+    CLAIM_PREWARM_BOOT_DELAY_SEC,
+    CLAIM_PREWARM_TICK_MINUTES,
     CLAIM_PROFILE_TTL,
     CLAIM_SITE_TTL,
     CLAIM_STATE_STALE,
@@ -340,6 +343,15 @@ class ClaimMixin:
         except Exception as err:  # noqa: BLE001
             logger.debug(f"认领：枚举站点失败 {err}")
         # 兜底：站点从 MP 删了但任务还挂着 → 仍要出现在全集里（否则任务名下的种漏扫）。
+        # 19.17.26：但**已软下线**的站不在此列——它的任务是我们主动留着的（数据全留），
+        #   不该再被扫认领（站都挂了，抓站端只会失败/耗 PV）。
+        _off = {}
+        try:
+            _off_fn = getattr(self, '_offline_map', None)
+            _off = _off_fn() if callable(_off_fn) else {}
+        except Exception:  # noqa: BLE001
+            _off = {}
+        _off_ids = set(str(k) for k in (_off or {}).keys())
         try:
             for task in (getattr(self, "_task_configs", {}) or {}).values():
                 try:
@@ -347,6 +359,8 @@ class ClaimMixin:
                 except (TypeError, ValueError):
                     sid = 0
                 if not sid or sid in out:
+                    continue
+                if _off_ids and str(sid) in _off_ids:
                     continue
                 domain = _claim_domain_of(getattr(task, "site_domain", ""))
                 out[sid] = {
@@ -1954,6 +1968,58 @@ class ClaimMixin:
         data["built_at"] = time.time()
         cache_set(self, "claim", cache_key, {"at": time.time(), "data": data}, CLAIM_STATE_STALE)
         return data
+
+    def claim_prewarm_watch(self) -> None:
+        """★ 19.17.7：认领整页缓存保活（把 40~75s 冷启动挡在用户点开之前）。
+
+        症状：页面挂载 1.5s 自动预热 /claim，若缓存已过期（>1h 没人打开），请求要同步
+        build 40~75s（18 站站点行 + qB 快照 + 账本），手机端先超时；用户真进认领页
+        也得干等这么久。
+
+        做法：低频 worker（10min 醒）只盯**前端默认口径**那一格（全部站 / limit=0 /
+        local_only=1，与 ``loadClaim()`` 无参请求完全同 key），缓存缺失或年龄超过
+        CLAIM_PREWARM_AGE=40min（STALE=60min）才重建一次。一次 build 要抓 18 站，
+        每小时一次足够让缓存永不过期；每 10min 重建纯属白打站点。
+        同 key 已有构建在飞（用户正在拉列表）就直接跳过，绝不重复打站。
+        """
+        try:
+            if not (self._claim_sites_supported() or []):
+                return
+        except Exception as err:  # noqa: BLE001
+            logger.debug(f"认领缓存预热:站点能力读取失败:{err}")
+            return
+        key = self._claim_state_key("", self._claim_limit(0), True)
+        locks = getattr(self, "_claim_state_locks", None)
+        if not isinstance(locks, cacheops.KeyLocks):
+            locks = self._claim_state_locks = cacheops.KeyLocks("claim.statelock", max_entries=64)
+        guard = locks.get(key)
+        if not guard.acquire(blocking=False):
+            return
+        try:
+            hit = cache_get(self, "claim", key, CLAIM_STATE_STALE)
+            age = max(0.0, time.time() - float((hit or {}).get("at") or 0)) if isinstance(hit, dict) else -1.0
+            if age >= 0 and isinstance(hit, dict) and isinstance(hit.get("data"), dict) and age < CLAIM_PREWARM_AGE:
+                return
+            self._claim_state_build(None, 0, key, refresh_site=False, local_only=True)
+            logger.info("认领缓存预热:完成（默认口径，用户打开即命中）")
+        except Exception as err:  # noqa: BLE001
+            logger.debug(f"认领缓存预热失败：{err}")
+        finally:
+            guard.release()
+
+    def claim_prewarm_bootstrap_async(self, delay: float = CLAIM_PREWARM_BOOT_DELAY_SEC) -> None:
+        """加载后补跑一次（调度器首轮 = 注册 + 整周期，热重载会把周期反复归零）。"""
+        def _run() -> None:
+            try:
+                time.sleep(float(delay))
+                self.claim_prewarm_watch()
+            except Exception as err:  # noqa: BLE001
+                logger.debug(f"认领缓存预热:启动补跑失败:{err}")
+
+        try:
+            threading.Thread(target=_run, name="mf-claim-prewarm", daemon=True).start()
+        except Exception as err:  # noqa: BLE001
+            logger.debug(f"认领缓存预热:补跑线程启动失败:{err}")
 
     def _claim_state_refresh(self, site_id: str, limit: int, local_only: bool = True) -> None:
         """后台刷新（同一 key 单飞，避免并发打站点）。"""

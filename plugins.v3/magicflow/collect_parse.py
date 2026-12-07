@@ -1166,12 +1166,243 @@ def parse_claim_page(html_text: Any) -> Dict[str, Any]:
 # ------------------------------------------------------------
 
 
+#: 展示用分辨率（19.16.75）：只认标题里的清晰规格串，按从高到低排序。
+#: ★ 不猜：标题没写就是空，宁可少显示一个 chip，也不把「H.264」误当 480p。
+_RESOLUTION_RE = re.compile(
+    r"(?<!\d)(8\s*K|4\s*K|UHD|2160\s*[pi]|1080\s*[pi]|720\s*[pi]|480\s*[pi])(?!\d)", re.I)
+
+
+def parse_resolution(title: Any) -> str:
+    """发布名 → 展示用分辨率（``4K`` / ``1080p``…）；取不到返回空串。
+
+    两处调用：``parse_rss_items``（NexusPHP RSS）与 API 站展示行 —— 口径只此一份。
+    """
+    m = _RESOLUTION_RE.search(str(title or ""))
+    if not m:
+        return ""
+    raw = re.sub(r"\s+", "", m.group(1)).upper()
+    if raw == "UHD":
+        return "4K"
+    # 规格后缀 p/i 统一小写（2160P → 2160p）；8K/4K 保持大写
+    return re.sub(r"([PI])$", lambda mm: mm.group(1).lower(), raw)
+
+
+#: 站点描述里的中文片名行（NexusPHP 各站格式）：「◎片　　名　xxx」「中文名：xxx」
+#: ★ 只认明确的「片名/中文名/译名」标签行，不抓任意中文（否则「引用/官组作品/曲目列表」会被当成片名）。
+_CN_TITLE_RE = re.compile(
+    r"(?:^|[\n\r>])\s*[◎●]?\s*(?:片\s*名|中文\s*名|译\s*名|副\s*标\s*题)\s*[：:　\s]{0,6}\s*([^\n\r<]{2,60})")
+
+
+def parse_desc_cn_title(desc: Any) -> str:
+    """从 RSS 描述里抠中文片名；没有明确片名行就返回空串（不猜、不抓任意中文）。
+
+    仅当抠出的值**含汉字**才算数 —— 「片名: Only Joling」这种英文值不算，交给识别链兜底。
+    """
+    text = str(desc or "")
+    if not text:
+        return ""
+    m = _CN_TITLE_RE.search(text)
+    if not m:
+        return ""
+    val = re.sub(r"\s+", " ", m.group(1)).strip(" 　:-·|")
+    # ★ 19.16.83：片名行后面常跟 `[内封中字]` / `+ 特典` 这类附加信息，一起当片名会带出去。
+    val = re.split(r"[【\[]", val, 1)[0].strip(" 　:-·|")
+    val = re.split(r"\s*[+＋]\s*(?:特典|花絮|番外|OVA|SP)\b", val, 1, flags=re.I)[0].strip(" 　:-·|")
+    if not val:
+        return ""
+    # ★ 站点常把多个译名写成一串（「乘风2026 / 乘风破浪7 / 浪姐7 / …」）→ 只取第一段，
+    #   否则第一行会被别名淹没。切完仍要含汉字（「片名：Only Joling / 第二季」第一段是英文，
+    #   但整串含中文 → 保留整串，不能因为切完是英文就丢掉）。
+    first = re.split(r"\s*[/／|｜]\s*", val)[0].strip()
+    if re.search(r"[\u4e00-\u9fa5]", first):
+        return first
+    return val if re.search(r"[\u4e00-\u9fa5]", val) else ""
+
+
+# ★ 站点 RSS 的另一种副标题形态（19.16.78）：链接带 ismalldescr=1 时，
+#   中文元信息会被拼进 title 尾部的方括号，description 反而是空的。
+#   只在「方括号里有 `|` 分隔的结构化元信息」时才认，避免把 `[4K版]` 之类规格标签误当片名。
+#
+# ★ 19.16.80：副标题里的季集标签不能再丢。线上实测三种位置都有：
+#   ① 独立段：`古乐风华录 | 2026 | 第1季第3集 | …`
+#   ② 片名段自带：`十六夜膳房 第1季 第8集 | 类型：…`
+#   ③ 别名串尾部：`小五当官 / The Officer of Xiao Wu 第33-40集 | 主演：…`
+#   只认明确的中文写法，不碰年份 / 分辨率 / 地区 / 类型 / 发布组。
+_EPISODE_TAG_RE = re.compile(
+    r"第\s*\d+\s*季\s*第\s*\d+\s*集"                       # 第1季第3集 / 第1季 第8集
+    r"|第\s*\d+\s*[-–—]\s*\d+\s*集"                        # 第33-40集
+    r"|第\s*\d+\s*集"                                       # 第399集 / 第252集
+    r"|\d+\s*集\s*全"                                       # 24集全 / 12集全
+    r"|全\s*\d+\s*集"                                       # 全16集 / 全6集
+    r"|第\s*[一二三四五六七八九十\d]+\s*季"                  # 第四季 / 第2季 / 第一季
+)
+
+# ★ 19.16.83：片名段自己会带一堆垃圾尾巴。线上实测（星陨阁/咖啡）三种：
+#   ① 规格用 `【】` 或内嵌 `[` 挂在片名后：`一瓯春 全30集【杜比视界+高帧率】【导演：潘安子`
+#   ② 频道号当片名前缀：`中央电视台电视剧频道 两京十五日 …`、`CCTV-9 | 牛河梁 | 2026`
+#   ③ 别名串用空格挤在同一段：`欲望的陷阱 A Trap Called Desire 욕망의 덫 第01季 第65集`
+#   统一在「取到片名段之后」收口，不再影响「片名只认第一段」这条铁律。
+_RSS_CN_CUT_RE = re.compile(r"[【\[]")                          # 内嵌方括号 → 片名到此为止
+_RSS_CN_CHANNEL_RE = re.compile(r"^\s*(?:CCTV[-\s]?\d+|中央电视台[^\s]{0,8}频道)\s*")
+_RSS_CN_CHANNEL_ONLY_RE = re.compile(
+    r"^\s*(?:CCTV[-\s]?\d+|中央电视台[^\s]{0,8}频道)\s*$")
+_RSS_CN_NEWFAN_RE = re.compile(
+    r"^\s*(?:19|20)\d{2}\s*年\s*\d{1,2}\s*月(?:新番组?|新番)\s*")
+#: 版本/规格/字幕词 —— 出现即视为片名结束（`关于我母亲的一切 CC标准收藏版 蓝光原盘 REMUX`）
+_RSS_CN_SPEC_RE = re.compile(
+    r"标准收藏|蓝光|原盘|REMUX|内封|外挂|中字|字幕|简体|繁体|简英|繁英|"
+    r"国语|粤语|双语|多语|特效|高码率|高帧率|杜比|HDR|DIY", re.I)
+
+
+def _cn_len(s: str) -> int:
+    return len(re.findall(r"[\u4e00-\u9fa5]", s or ""))
+
+
+def _cn_variant(a: str, b: str) -> float:
+    """b 的汉字有多少比例已出现在 a 里 —— 判断「简繁两种写法」这类紧邻别名。"""
+    sb = set(re.findall(r"[\u4e00-\u9fa5]", b or ""))
+    if not sb:
+        return 0.0
+    return len(sb & set(re.findall(r"[\u4e00-\u9fa5]", a or ""))) / len(sb)
+
+
+def _cn_clean_seg(seg: Any) -> str:
+    """片名段收口：截内嵌方括号 → 去频道/新番前缀 → 别名取第一个 → 剥规格尾巴。"""
+    s = _RSS_CN_CUT_RE.split(str(seg or ""), 1)[0]
+    s = _RSS_CN_NEWFAN_RE.sub("", s)
+    s = _RSS_CN_CHANNEL_RE.sub("", s)
+    # 别名串取第一个**含中文**的（`나당전쟁록 / 대왕문무 / 大王文武` → 大王文武）；
+    # 全都没中文就取第一个，交给上层判「纯外文保持原文」。
+    _al = [a for a in re.split(r"\s*[/／]\s*", s) if a.strip()]
+    s = next((a for a in _al if _cn_len(a) >= 2), _al[0] if _al else "")
+    s = re.sub(r"\s+", " ", s).strip(" 　|｜:：·・、～~-,]")
+    toks = [t for t in s.split(" ") if t]
+    keep: List[str] = []
+    for idx, tok in enumerate(toks):
+        if not keep:
+            keep.append(tok)
+            continue
+        if _RSS_CN_SPEC_RE.search(tok):
+            break                                   # 规格/版本/字幕词 → 片名到此为止
+        if _cn_len(tok) == 0:
+            # 中文名中间夹一个英文词（`魔法少女育成计划 restart 第1季`）保留；
+            # 后面接着还是非中文（`欲望的陷阱 A Trap Called Desire 욕망의 덫`）= 别名串 → 截断。
+            nxt = toks[idx + 1] if idx + 1 < len(toks) else ""
+            if _cn_len(nxt) > 0:
+                keep.append(tok)
+                continue
+            break
+        if _cn_variant("".join(keep), tok) >= 0.6:
+            break                                   # 简繁异写紧邻（`…计划restart 魔法少女育成計畫restart`）
+        keep.append(tok)
+    return " ".join(keep).strip(" 　:：·・、～~-,]")
+
+
+def parse_title_cn_subtitle(title: Any) -> str:
+    """从 title 尾部 `[片名 | 年份 | 季集 | …]` 取「中文片名 + 季集」。
+
+    19.16.80：原来只取第一段片名，把「第1季第3集 / 第399集 / 24集全」全丢了。
+    现在从整个副标题块扫季集标签拼在片名后；片名自带的标签不重复，
+    片名只写了季而独立段给了「季+集」时用详细的那条替换。
+
+    纯外文（Running Man/런닝맨、Only Joling、Windows 11）抠不到中文片名 → 返回空串，
+    交识别链 / 原文兜底（用户口径：没有翻译就保持原文，绝不硬翻）。
+    """
+    text = str(title or "").strip()
+    if not text or not text.endswith("]"):
+        return ""
+
+    def _zh(s: str) -> int:
+        return len(re.findall(r"[\u4e00-\u9fa5]", s or ""))
+
+    def _plain(s: str) -> str:
+        return re.sub(r"\s+", "", s or "")
+
+    for pos, ch in enumerate(text):
+        if ch != "[":
+            continue
+        inner = text[pos + 1:-1].strip()
+        if "|" not in inner and "｜" not in inner:
+            continue
+        # ★ 片名只认**第一段**（别名串取第一个）。不能逐段找中文：
+        #   `[Running Man/런닝맨 | 2010 | 韩国 | …]` 会把「韩国」当片名，
+        #   `[[从来没有开枪 | 类型：喜剧 | …]]` 会把「类型：喜剧」当片名。
+        # 19.16.83 两个例外：① 首段是纯频道号（`CCTV-9 | 牛河梁 | …`）
+        #   ② 首段只是「2026年4月新番」这种档期标记（`| 日本三国 | 全12集`）→ 都挪到下一段。
+        parts = re.split(r"\s*[|｜]\s*", inner)
+        head = 0
+        while head < len(parts) - 1 and (
+                _RSS_CN_CHANNEL_ONLY_RE.match(parts[head].strip())
+                or (_RSS_CN_NEWFAN_RE.match(parts[head].strip())
+                    and not _cn_clean_seg(parts[head]))):
+            head += 1
+        raw_head = _RSS_CN_CUT_RE.split(parts[head], 1)[0]
+        if "]" in raw_head:
+            # 这个 `[` 是上一个类型标签（`[电影] X [片名 | …]`）的闭合，不是片名起点 → 换下一个 `[`
+            continue
+        name = _cn_clean_seg(raw_head)
+        if _zh(name) < 2:
+            # 片名段纯外文（Running Man/런닝맨）或整段是发布组方括号 → 保持原文，
+            # 不把后面的标签段当片名（下一个 `[` 会再试一次）。
+            continue
+
+        # 从整个副标题块扫季集（独立段 / 片名段自带 / 别名串尾部都有），去重保序。
+        tags: List[str] = []
+        for m in _EPISODE_TAG_RE.finditer(inner):
+            tag = re.sub(r"\s+", " ", m.group(0)).strip()
+            if not any(_plain(tag) == _plain(old) for old in tags):
+                tags.append(tag)
+        # 片名里已经写全的标签不再重复拼。
+        rest = [t for t in tags if _plain(t) not in _plain(name)]
+        # 片名只写了「第四季」、独立段给了「第4季第352集」→ 用详细的替换片名尾部短季标签。
+        season_tail = re.search(r"第\s*[一二三四五六七八九十\d]+\s*季\s*$", name)
+        if season_tail and any("季" in t and "集" in t for t in rest):
+            name = name[:season_tail.start()].rstrip()
+        if rest:
+            name = name + " " + " ".join(rest)
+        return name
+
+    # ★ 19.16.81：无 `|` 方括号兜底 —— 只认「中文片名 + 明确季集标签」这一种结构。
+    #   线上 50 条实测 18 条无竖线方括号：14 条字幕/规格标签、2 条系统镜像描述、
+    #   2 条纯外文名带中文季集（按口径保持原文），只有 `[第一个男人 全140集]` 是真片名。
+    #   三条判据同时满足才认：①方括号含季集标签 ②剥掉标签后是纯中文短名（2~20 字）
+    #   ③名字段不含字幕/配音/语种等噪音 —— 一刀切放宽会把 `[4K版]` 当片名。
+    cn_core_re = re.compile(r"^[\u4e00-\u9fa5\d\s:：·・、～~\-]+$")
+    cn_noise_re = re.compile(
+        r"字幕|配音|音轨|国语|粤语|英语|多语|中字|简繁|双语|韩语|日语|特效|花絮|预告")
+    for pos, ch in enumerate(text):
+        if ch != "[":
+            continue
+        inner = text[pos + 1:-1].strip()
+        if "|" in inner or "｜" in inner:
+            continue
+        # 19.16.83：`[机动战士高达00 第一季 [内封中字]]` 这类内嵌方括号 → 截断后按外框内容处理，
+        #   不再整条放弃（原来是「残留方括号就跳过」）。
+        inner = _RSS_CN_CUT_RE.split(inner, 1)[0].strip()
+        raw = [m.group(0) for m in _EPISODE_TAG_RE.finditer(inner)]
+        if not raw:
+            continue
+        core = _cn_clean_seg(inner)
+        for tag in raw:
+            core = core.replace(tag, " ")
+        # `我的朋友很少 第一季 + 特典` → `+` 之后是附加内容，不算片名
+        core = re.split(r"\s*[+＋]", core, 1)[0]
+        core = re.sub(r"\s+", " ", core).strip(" 　:：·・、～~-")
+        if not (2 <= len(core) <= 20):
+            continue
+        if _zh(core) < 2 or not cn_core_re.match(core) or cn_noise_re.search(core):
+            continue
+        ep = " ".join(dict.fromkeys(re.sub(r"\s+", " ", t).strip() for t in raw))
+        return f"{core} {ep}"
+    return ""
+
+
 def parse_rss_items(xml_text: str, limit: int = 30) -> List[Dict[str, Any]]:
-    """站点 RSS → 展示用条目列表（``ET`` 解析，含促销/做种数启发式提取）。
+    """站点 RSS → 展示用条目列表（``ET`` 解析，含促销/做种数/分辨率启发式提取）。
 
     体积优先取 ``<enclosure length>``（字节串）；没有则从标题里的 ``[1.5 GB]`` 反推。
-    promo / seeders / leechers 全部从「标题 + 描述前 1200 字」正则提取 —— 各站格式不一，
-    取不到就留空，不猜。解析失败（非 XML）直接抛 —— 调用方按「不是 RSS」处理。
+    promo / seeders / leechers / resolution 全部从「标题 + 描述前 1200 字」正则提取 ——
+    各站格式不一，取不到就留空，不猜。解析失败（非 XML）直接抛 —— 调用方按「不是 RSS」处理。
     """
     root = ET.fromstring(xml_text)
     out: List[Dict[str, Any]] = []
@@ -1213,11 +1444,81 @@ def parse_rss_items(xml_text: str, limit: int = 30) -> List[Dict[str, Any]]:
             "promo": m.group(1) if m else "",
             "seeders": int(ms.group(1)) if ms else None,
             "leechers": int(ml.group(1)) if ml else None,
+            "resolution": parse_resolution(title),
             "desc": desc[:200],
+            "desc_cn": parse_desc_cn_title(desc),
+            "title_cn": parse_title_cn_subtitle(title),
         })
         if len(out) >= limit:
             break
     return out
+
+
+_RSS_IMG_RE = re.compile(r"""<img[^>]+src\s*=\s*["']([^"']+)["']""", re.I)
+
+
+def parse_rss_media_items(xml_text: str, limit: int = 50) -> List[Dict[str, Any]]:
+    """站点 RSS → **带图条目**（19.16.95「9kg」用）。
+
+    与 ``parse_rss_items`` 的差别只有三点，故意另开一份（字段契约不同，合并会变成一堆可选字段）：
+      · ``images``：描述里的全部 ``<img src>``（原始 HTML 已转义，先 ``unescape`` 再正则）；
+      · ``pub_ts``：``pubDate`` 转时间戳，前端要按时间排序/显示相对时间；
+      · ``cat_id``：``<category domain="…?cat=410">`` 里的分类号，用来核对「订阅分类有没有生效」。
+
+    ★ 图片只取**地址**，不在这里下载 —— 抓图是 IO，归调用方（rss9kg）按需代理。
+    """
+    import html as _html
+    from email.utils import parsedate_to_datetime
+
+    root = ET.fromstring(xml_text)
+    out: List[Dict[str, Any]] = []
+    for it in root.iter("item"):
+        def _g(tag: str) -> str:
+            el = it.find(tag)
+            return (el.text or "").strip() if el is not None else ""
+
+        enc = it.find("enclosure")
+        desc_html = _html.unescape(_g("description"))
+        imgs: List[str] = []
+        for src in _RSS_IMG_RE.findall(desc_html):
+            src = str(src or "").strip()
+            if src.lower().startswith(("http://", "https://")) and src not in imgs:
+                imgs.append(src)
+        pub = _g("pubDate")
+        pub_ts = 0.0
+        try:
+            pub_ts = parsedate_to_datetime(pub).timestamp() if pub else 0.0
+        except Exception:  # noqa: BLE001
+            pub_ts = 0.0
+        cat_el = it.find("category")
+        cat_id = 0
+        if cat_el is not None:
+            m = re.search(r"[?&]cat=(\d+)", str(cat_el.get("domain") or ""))
+            cat_id = int(m.group(1)) if m else 0
+        out.append({
+            "tid": _g("guid") or _rss_tid_of(_g("link")),
+            "title": _g("title"),
+            "link": _g("link"),
+            "category": _g("category"),
+            "cat_id": cat_id,
+            "pub": pub,
+            "pub_ts": pub_ts,
+            "size_bytes": int(enc.get("length") or 0) if enc is not None else 0,
+            "enclosure": (enc.get("url") if enc is not None else "") or "",
+            "images": imgs[:6],
+        })
+        if len(out) >= max(1, int(limit or 50)):
+            break
+    return out
+
+
+def _rss_tid_of(link: str) -> str:
+    """详情页 URL → 种子 id（``/detail/1303771`` 或 ``?id=1303771``）。"""
+    m = re.search(r"/detail/(\d+)", str(link or ""))
+    if m:
+        return m.group(1)
+    m = re.search(r"[?&]id=(\d+)", str(link or ""))
+    return m.group(1) if m else ""
 
 
 def parse_rss_torrents(xml_text: Any) -> List[Dict[str, Any]]:
@@ -1625,7 +1926,6 @@ def parse_bonus_exchange_page(text: Any) -> Dict[str, Any]:
         ``ok``：页面有效（有 exchange 表单）—— 登录失效 / 报错页应为 False；
         ``balance``：站点自报的当前魔力（float，取不到为 None，**不伪造 0**）；
         ``currency``：站点币名（魔力值 / 鲸币 / 金元宝…）；
-        ``uploaded_gb``：页头用户条的上传量（GB，float，取不到为 None；★ 19.16.32 供兑换后核对）；
         ``items``：[{option, title, price, size_gb, kind, count, disabled, disabled_reason, submit}]；
         ``kinds``：各类项数 {upload, invite, temp_invite}；
         ``form_count``：全页 exchange 表单数（含不接的类型，便于审计页是否解析全）；
@@ -1633,7 +1933,7 @@ def parse_bonus_exchange_page(text: Any) -> Dict[str, Any]:
     """
     raw = str(text or "")
     out: Dict[str, Any] = {
-        "ok": False, "balance": None, "currency": "", "uploaded_gb": None, "items": [],
+        "ok": False, "balance": None, "currency": "", "items": [],
         "kinds": {"upload": 0, "invite": 0, "temp_invite": 0},
         "form_count": 0, "why": "",
     }
@@ -1653,18 +1953,6 @@ def parse_bonus_exchange_page(text: Any) -> Dict[str, Any]:
     cm = re.search(r"用你的\s*([^\s（(，,]{1,10})\s*[（(]当前", tb)
     if cm:
         out["currency"] = cm.group(1).strip()
-    # ★ 19.16.32：兑换后核对「上传量」是否真到账——NexusPHP 页头用户条恒有「上传量：823.93 GB」，
-    #   转成 GB 返回；取不到就 None（不伪造 0）。
-    um = re.search(r"上传量\s*[：:]\s*([\d.,]+)\s*(TB|GB|MB|KB|B)\b", tb, re.I)
-    if um:
-        try:
-            _uv = float(um.group(1).replace(",", ""))
-            _u = um.group(2).upper()
-            _scale = {"TB": 1024.0, "GB": 1.0, "MB": 1 / 1024.0,
-                      "KB": 1 / 1024.0 / 1024.0, "B": 1 / 1024.0 / 1024.0 / 1024.0}.get(_u, 1.0)
-            out["uploaded_gb"] = round(_uv * _scale, 4)
-        except (ValueError, OverflowError):
-            pass
     if out["balance"] is None:
         # ★ 19.16.29 兜底：部分站文案是「魔力值：12,028.6」（★ 数字在关键词后，PT时间）
         #   只在主规则取不到时生效，避免覆盖已正确的站（如高清杜比的「积分」不是余额）。

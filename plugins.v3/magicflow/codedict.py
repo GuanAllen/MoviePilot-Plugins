@@ -45,7 +45,9 @@ GLOSSARY: List[Dict[str, Any]] = [
     {"title": "职务 / 身份（`tagspec.py`）", "head": None, "rows": [
         ["职务 `STATE_*`：`刷流`(STATE_BRUSH) / `魔力`(STATE_BONUS) / `静默`(STATE_SILENT) / "
          "`推荐`(STATE_RECOMMEND) / `H&R`(**STATE_HR，不可手设**，只由 `_hr_obligation` 派生) / "
-         "`保种`(STATE_KEEP，不可手设，只由 `action=hold` 进）。"],
+         "`保种`(STATE_KEEP，不可手设，只由 `action=hold` 进) / `认领`(STATE_CLAIM) / "
+         "`点播`(STATE_ONDEMAND) / `音乐`(STATE_MUSIC) / `新种`(STATE_RSS，19.16.92)。"
+         "后四个是**在途管道**职务：加种即挂、结算即摘，别当长期职务用。"],
         ["身份 `SUB_*`：`新`(SUB_NEW) / `资源`(SUB_RESOURCE) / `普通`(SUB_PLAIN)。"],
         ["状态账本真值源：`SeedLedgerStore`（`ledger.py`，5 表后端）。"],
     ]},
@@ -60,6 +62,14 @@ GLOSSARY: List[Dict[str, Any]] = [
         ["★ 19.12.4 **站端确认闸门**：结清前先看站端 myhr 最近一轮对账（`_hr_site_debt_index` / "
          "`_hr_site_verdict`）—— 站端还欠就**不结清**、已 settled 的会被**重开**；站端说欠的 hash "
          "一律进保护集合（`_hr_bill_owed_hashes`）。回退开关 `HR_SETTLE_SITE_GATE`。"],
+        ["★ 19.12.40 **fail-closed**：站端 `unknown`（抓取失败/记录缺失/覆盖不完整/证据过旧）"
+         "**不再结清**（旧口径是「判不明 → 按本地结清」，等于赌）。结清只认站端明确 `clear`；"
+         "被挡下的账单写 `settle_block=site_owed|site_unknown` 便于排查。"],
+        ["★ 19.12.40 **删账要证据**：连续无进度只记 `stalled_at`（不删）；种从 qB 消失只记 "
+         "`missing_since` + `alive=False`（不删），只有「站端明确 clear 且缺席超 "
+         "`HR_BILLS_MISSING_TTL_DAYS`（30d）」才销账；qB 快照为空整轮跳过。"],
+        ["★ 19.12.40 结清与职务**无关**：tick 只按 hash 读 qB `seeding_time`，挂在 H&R / 保种 / "
+         "认领 / 刷流名下都能结清；结清只改本账单，不改任何岗位归属。"],
     ]},
     {"title": "做种时长四类口径(★ 别再统称「保种」)", "head": ["口径", "字段", "真值源 / 位置"], "rows": [
         ["**义务工时**(站点要求做满多少小时)", "`seed_need_hours` → 账单 `need_h`",
@@ -110,9 +120,12 @@ GLOSSARY: List[Dict[str, Any]] = [
         ["真值源:全局设置 `models.py::MagicFlowSettingsPayload`;`features/core.py` 读入 `self._hr_seed_margin_hours` / `self._hr_deadline_warn_hours`。"],
     ]},
     {"title": "站点报表分类桶（`features/sitereport.py`）", "head": None, "rows": [
-        ["★ 两轴分级：第一级七桶 `BUCKET_BRUSH` 刷流 / `BUCKET_BONUS` 魔力 / `BUCKET_CLAIM` 认领（19.10.11，站点认领承诺） / "
+        ["★ 两轴分级：第一级八桶 `BUCKET_BRUSH` 刷流 / `BUCKET_BONUS` 魔力 / `BUCKET_CLAIM` 认领（19.10.11，站点认领承诺） / "
          "`BUCKET_HR` 保种（欠H&R挂补） / "
+         "`BUCKET_RSS` 新种（19.16.92，站点新种在途，`__rss__` 职务，下完转资源/入库后退桶） / "
          "`BUCKET_SILENT` 静默（含 新/资源/普通 三子桶）/ `BUCKET_RESCUE` 补源 / `BUCKET_EXTERNAL` 外部（顺序见 `_BUCKET_ORDER`）。"],
+        ["★ 两条路径必须同口径：`sitereport._site_report_bucket`（走标签）与 `reportview._bucket_from_ledger`（走账本）"
+         "改桶时一起改，否则同一批种在两个页面里分到不同桶。"],
         ["第二级传输三态：`TRANSPORT_DOWNLOADING` 未完成 / `TRANSPORT_PAUSED` 暂停 / `TRANSPORT_SEEDING` 做种中（不单独成桶）。"],
         ["债务/账本只作列字段（`item.hr`/`item.bill`），不再当桶。"],
     ]},
@@ -137,8 +150,25 @@ GLOSSARY: List[Dict[str, Any]] = [
         ["纳管/退出 worker：`_claim_host_status(resume=True)`（`features/claim.py`，15 分钟一轮）。退出还原 `prev_state`（只认刷流/魔力），缺省回静默并当场 pause。"],
         ["手动退出：`set_tag_state` 把职务改成非「认领」→ 账本 `manual=True` → worker 不再拉回；改回「认领」即恢复。"],
         ["跨职务抢占（19.10.12）：**只认 `dutyreg.duty_take_check`** —— 认领是 `poach=True` 的特殊岗位，"
-         "可从刷流/魔力/点播/音乐/H&R 名下收人；但手动保种（95）比它高，不抢。"
+         "可从刷流/魔力/点播/音乐名下收人；但保种池同级（手动保种 / 认领 / H&R 都是 95）互不相抢。"
          "别再加「某处显式跳过 `__claim__`」那种补丁。"],
+    ]},
+    {"title": "站点新种职务（19.16.92，`__rss__`）", "head": None, "rows": [
+        ["职务常量 `STATE_RSS='新种'`（`tagspec.py`）；宿主 `RSS_TASK_ID='__rss__'`（`dutyreg.ID_RSS`，"
+         "`kind=KIND_PIPE` / `priority=70`）；标签轴 `魔流-<站>-新种`，qB 分类「新种」。"],
+        ["**为什么不塞进点播**：站点新种是「顺手下的」，点播是「我要看这部片」—— 两笔账。"
+         "点播清单只该有用户点过的片（`_ondemand_items` 按 `kind` 过滤），新种在种子页 / 站点报表「新种」桶看。"],
+        ["在途槽与点播**同一套**（`_ondemand_mark` 的 `inflight`，靠 `kind` 区分）："
+         "加种即挂（`tags.media_grab` → `duty_assign`）→ settle 对账 → `files.set_identity(gid, SUB_RESOURCE, by='rss')` "
+         "→ 收尾（`_rss_settle_one`）→ 摘职务回静默。**别复制一份结算链**。"],
+        ["★ 与点播唯一的实质差别：**入不入库是下载时定的**（`want_import`，下载弹窗可单条关）。"
+         "关掉 → 只转资源、文件留在用户选的目录（AV/非影视的出口子）；开着 → 整理入库。"
+         "入库失败**不退职务**，按退避重试（在途种继续做种），连续 5 次才退回静默并告警。"],
+        ["H&R 照管：`priority=70` 与点播同级 → `__hr_host__`（95，`poach=True`）能从新种名下挑人；"
+         "`_od_release` 只从 `__ondemand__` / `__rss__` 两个管道宿主放人，不抢保种/认领。"],
+        ["种子照管：在途 `state=新种` ≠ 静默 → 免疫静默池的暂停闸与清理闸；"
+         "`deletegate` 也豁免它（加种时同样打了 `sub=资源`，还没结算入库，不能算库内资产）。"],
+        ["不再用裸标签 `魔流-新种`（`RSS_DL_TAG`）：无站点会被 `parse_tag` 解成「无站点职务」，与真职务撞车 —— 19.90/91 的历史种才需要兼容。"],
     ]},
     {"title": "岗位注册表 / 占位口径（19.10.12，`dutyreg.py`）", "head": None, "rows": [
         ["单一真值：岗位 id / 展示名 / 职务 / 优先级 / 租约 / **能不能跨岗挑人**全在 `DUTIES` 一张表；"
@@ -147,10 +177,15 @@ GLOSSARY: List[Dict[str, Any]] = [
          "读账本那一侧包成 `dutyops.free_for(rec, taker, now=)`，调用方不必再手抠 `taken_by`/`lease_until`。"],
         ["**默认口径：只从「没岗位」的池子招人**（`poach=False`）—— 静默托管/辅种不算占岗（静默=没岗位）；"
          "未登记真任务（动态 task_id）看租约，过期即视为空缺。"],
-        ["特殊岗位（`poach=True`）只有三个：**手动保种 95 / 认领 90 / H&R 80** —— 「不做就违约」或「人工点名」。"
-         "它们也只能从**优先级更低**的岗位挑人（同级不抢，先到先得）。"],
+        ["特殊岗位（`poach=True`）只有三个：**手动保种 / 认领 / H&R 统一 95**（19.12.39 起；"
+         "原 95/90/80 会让认领单向吸走 H&R 的种）—— 「不做就违约」或「人工点名」，同一档保种池。"
+         "它们只能从**优先级更低**的岗位挑人；同级一律不抢，归属按**先到先得保留现状**"
+         "（不做「谁更该管」的二次裁决，否则两个 worker 每轮互相搬运）。"],
+        ["岗位 `kind` 四分类：`KIND_TASK` 真任务（刷流/魔力/跨站取种）/ `KIND_HOST` 常驻伪任务（保种三档、静默托管）"
+         "/ `KIND_PIPE` **在途管道**（音乐线、点播、新种下载 —— 加种即挂、下完即摘，账本 state≠静默故免疫暂停/清理闸）"
+         "/ `KIND_IDENT` 只贴身份（辅种）。`occupancy` = 「占着岗位」，静默托管与辅种都不算占岗。"],
         ["加岗位别回头补「跳过它」：在 `DUTIES` 里写 `priority` / `poach` 就够；"
-         "`tools/test_dutyreg.py` 钉住 8 岗位落库值与这套矩阵。"],
+         "`tools/test_dutyreg.py` 钉住 8 个固定 id 岗位的落库值与这套矩阵（含 `__rss__`）。"],
     ]},
     {"title": "岗位操作 / 纳管中台（19.10.12，`dutyops.py`）", "head": None, "rows": [
         ["分工：`dutyreg` = **岗位表 + 判据**（纯数据）；`dutyops` = **交接动作**（读账本 → 判 → 贴标签 → 写账本 → 谁拉起）。"],

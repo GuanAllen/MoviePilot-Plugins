@@ -231,6 +231,7 @@ def api_channels_fallback() -> Dict[str, Any]:
                 "search": {"path": "/torrent/search", "body": "json"},
                 "detail": {"path": "/torrent/detail", "body": "form", "param": "id"},
                 "dl": {"path": "/torrent/genDlToken", "body": "form", "param": "id"},
+                "rss_genlink": {"path": "/rss/genlink", "body": "json"},
             },
         },
         "yemapt": {

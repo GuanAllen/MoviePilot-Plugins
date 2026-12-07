@@ -58,9 +58,11 @@ from ..common import (
     DELETE_BREAKER_WINDOW_S,
     DELETE_BILL_ASSERT,
     ONDEMAND_TASK_ID,
+    RSS_TASK_ID,
 )
 from ..common import hr_incomplete, hr_complete_ratio_of
-from ..tags import is_library_asset, is_music_line, STATE_ONDEMAND, STATE_HR, STATE_KEEP
+from ..tags import (is_library_asset, is_music_line, STATE_ONDEMAND, STATE_RSS,
+                    STATE_HR, STATE_KEEP)
 from ..dutyops import claim_hashes
 
 
@@ -274,8 +276,10 @@ class DeleteGateMixin:
                 #   只是「将成为资源」——不算库内资产。否则它被 ``_od_assign`` 打上的
                 #   ``sub=资源`` 会让「点播移除」被本闸门自己硬拦（15.8.4 引入的死结）。
                 #   结算（``_od_release`` → state=静默）后才按资源身份受本闸门保护。
-                if str(rec.get("state") or "") == STATE_ONDEMAND \
-                        or str(rec.get("taken_by") or "") == ONDEMAND_TASK_ID:
+                # ★ 19.16.92：**在途新种**（state=新种 / taken_by=__rss__）同理 —— 它加种时
+                #   也被打了 ``sub=资源``，尚未结算入库，不能算库内资产，否则删除被自己硬拦。
+                if str(rec.get("state") or "") in (STATE_ONDEMAND, STATE_RSS) \
+                        or str(rec.get("taken_by") or "") in (ONDEMAND_TASK_ID, RSS_TASK_ID):
                     continue
                 # ★ 15.8.11 同版补丁：**音乐线**（qB 分类=音乐）身份也是「资源」（同点播），
                 #   但 Master 口径是「身份标签的要求要跟点播的资源一样 / 支持手动删除**未下完**的

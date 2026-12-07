@@ -57,6 +57,7 @@ from .collect_parse import (  # noqa: E402
     normalize_api_profile,
     parse_bonus_exchange_page,
     parse_claim_page,
+    parse_desc_cn_title,
     parse_leeching_rows,
     parse_mail_body,
     parse_mail_links,
@@ -64,7 +65,10 @@ from .collect_parse import (  # noqa: E402
     parse_myhr_page,
     parse_myhr_rows,
     parse_passkey,
+    parse_resolution,
     parse_rss_items,
+    parse_rss_media_items,
+    parse_title_cn_subtitle,
     parse_rss_torrents,
     parse_signin,
     parse_size,
@@ -289,6 +293,7 @@ _API_CHANNELS_FALLBACK: Dict[str, Any] = {
             "search": {"path": "/torrent/search", "body": "json"},
             "detail": {"path": "/torrent/detail", "body": "form", "param": "id"},
             "dl": {"path": "/torrent/genDlToken", "body": "form", "param": "id"},
+            "rss_genlink": {"path": "/rss/genlink", "body": "json"},
         },
     },
     "yemapt": {
@@ -1125,6 +1130,69 @@ class Http:
     def text(self, site_id: Any, url: str, *, kind: str = "browse", ttl: Optional[float] = None) -> Fetched:
         """按绝对 URL 取正文（仍受同域校验 / 闸门约束）。"""
         return self.fetch(site_id, "", kind=kind, ttl=ttl, absolute_url=url)
+
+    def image(self, site_id: Any, url: str, *, referer: str = "",
+              max_bytes: int = 8 * 1024 * 1024) -> Dict[str, Any]:
+        """抓一张图（二进制）。19.16.95「9kg」封面用。
+
+        为什么单独开一个方法而不是复用 ``fetch``：``fetch`` 的返回契约是 **文本**
+        （``Fetched.text``，还要过 XML/编码/PV 拦截页判定），图片进去会被 decode 坏。
+        这里仍是**唯一出口的同一个模块**，规矩照旧：同域校验 + 闸门计数 + 观测登记，
+        只是把原始字节原样带出来。
+
+        ★ 站内图床（``img.m-team.cc``）**必须带 Referer** 才给图，裸请求一律 403
+        （19.16.95 实测）；Referer 由调用方给（站点主页），不给就回 403。
+        """
+        sid = int(site_id or 0)
+        site = self._p._get_site(sid)
+        if not site:
+            return {"ok": False, "error": "站点不存在"}
+        target = str(url or "").strip()
+        if not target.lower().startswith(("http://", "https://")):
+            return {"ok": False, "error": "图片地址无效"}
+        if not self._p._url_allowed_for_site(target, site):
+            return {"ok": False, "error": "图片不在该站点域名下"}
+        allow, why = self._b.allow(sid, "cover", 1)
+        if not allow:
+            return {"ok": False, "error": why}
+        try:
+            from app.sdk.network import RequestUtils  # noqa: WPS433
+        except Exception as err:  # noqa: BLE001
+            return {"ok": False, "error": f"SDK 不可用: {err}"}
+        try:
+            _ua, _cookie = sanitize_site_headers(site)
+            ref = str(referer or self._base(site)).rstrip("/") + "/"
+            resp = RequestUtils(cookies=_cookie, ua=_ua, timeout=30, referer=ref).get_res(target)
+        except Exception as err:  # noqa: BLE001
+            return {"ok": False, "error": f"请求失败: {err}"}
+        if resp is None:
+            return {"ok": False, "error": "无响应"}
+        status = int(getattr(resp, "status_code", 0) or 0)
+        ctype = ""
+        try:
+            ctype = str(resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        except Exception:  # noqa: BLE001
+            ctype = ""
+        try:
+            data = bytes(resp.content or b"")
+        except Exception:  # noqa: BLE001
+            data = b""
+        finally:
+            try:
+                resp.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if status >= 400:
+            return {"ok": False, "error": f"HTTP {status}"}
+        if not data:
+            return {"ok": False, "error": "空响应"}
+        if len(data) > max_bytes:
+            return {"ok": False, "error": f"图片过大（{len(data) // 1024} KB）"}
+        if ctype and not ctype.startswith("image/"):
+            return {"ok": False, "error": f"返回的不是图片（{ctype}）"}
+        self._b.spend(sid, "cover", 1)
+        self._obs.record(f"cover:{sid}", ok=True, site=sid, detail=target)
+        return {"ok": True, "data": data, "mime": ctype or "image/jpeg"}
 
     def _mark_pv_blocked(self, site_id: int) -> None:
         """命中「每日访问上限」→ 熔断该站至次日凌晨（走插件既有的落盘实现）。"""

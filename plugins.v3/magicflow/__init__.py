@@ -71,8 +71,11 @@ from .features.registry import RegistryMixin
 from .features.claim import ClaimMixin
 from .features.bonus_exchange import BonusExchangeMixin
 from .features.rss import RssMixin
+from .features.rss9kg import Rss9kgMixin
 from .features.creds import CredsMixin
 from .features.trend import TrendMixin
+from .features.anniv import AnnivMixin
+from .features.siteoffline import SiteOfflineMixin
 from .features.health import HealthMixin
 from .features.eventlog import EventLogMixin
 from .features.sitereport import SiteReportMixin
@@ -84,7 +87,7 @@ from .features.plan import PlanMixin
 from .dupgate import DupGateMixin
 
 
-class MagicFlow(DupGateMixin, CoreMixin, RuntimeMixin, AgentApiMixin, AgentLedgerMixin, PlanMixin, ApiMixin, RescueMixin, SettingsMixin, StatusMixin, TasksMixin, BrushMixin, FormulaMixin, ProtectionMixin, DeleteGateMixin, HrMixin, HrBillsMixin, HrReconcileMixin, YemaHrMixin, AssetsMixin, JobsMixin, NotifyMixin, ServicesMixin, ReuseMixin, ReSeedMixin, YemaIndexMixin, CleanupMixin, CrossSeedMixin, TagsMixin, SilentMixin, TransferMixin, RecommendMixin, LiveMixin, ExamMixin, PoolMixin, CloudMixin, SiteOpsMixin, EventsMixin, ActionsMixin, DeckMixin, OnDemandMixin, DebugMixin, RegistryMixin, ClaimMixin, BonusExchangeMixin, RssMixin, CredsMixin, SiteLoginMixin, TrendMixin, HealthMixin, EventLogMixin, SiteReportMixin, ReconMixin, ReportViewMixin, MusicGrabMixin, _PluginBase):
+class MagicFlow(DupGateMixin, CoreMixin, RuntimeMixin, AgentApiMixin, AgentLedgerMixin, PlanMixin, ApiMixin, RescueMixin, SettingsMixin, StatusMixin, TasksMixin, BrushMixin, FormulaMixin, ProtectionMixin, DeleteGateMixin, HrMixin, HrBillsMixin, HrReconcileMixin, YemaHrMixin, AssetsMixin, JobsMixin, NotifyMixin, ServicesMixin, ReuseMixin, ReSeedMixin, YemaIndexMixin, CleanupMixin, CrossSeedMixin, TagsMixin, SilentMixin, TransferMixin, RecommendMixin, LiveMixin, ExamMixin, PoolMixin, CloudMixin, SiteOpsMixin, EventsMixin, ActionsMixin, DeckMixin, OnDemandMixin, DebugMixin, RegistryMixin, ClaimMixin, BonusExchangeMixin, RssMixin, Rss9kgMixin, CredsMixin, SiteLoginMixin, TrendMixin, AnnivMixin, SiteOfflineMixin, HealthMixin, EventLogMixin, SiteReportMixin, ReconMixin, ReportViewMixin, MusicGrabMixin, _PluginBase):
     """魔流插件主类。"""
 
     plugin_name = "魔流"

@@ -63,6 +63,11 @@ SIGNED_TEXTS = (
 )
 PV_LIMIT_RE = re.compile(r"访问次数已达上限|已达今日上限|每日访问次数|今日访问")
 API_SITE_DOMAINS = ("m-team", "mteam", "api.")
+# ★ 19.17.24：站点故障降噪——HTTP 5xx（522/503/502…）且监护室确认该站抢救中 →
+#   记 skipped（不刷红/不告警/不排重试），提示带「已抢救 N 小时」。两道门槛缺一不可：
+#   只有 5xx 但监护室说站点正常 → 照常报失败；监护室说抢救但本次是 Cookie 失效 → 照常报。
+_HTTP_5XX_RE = re.compile(r"HTTP\s*5\d\d|HTTP\s*=\s*5\d\d|\b(?:50[0-9]|51[0-9]|52[0-9]|53[0-9]|54[0-9])\b", re.I)
+_RESCUE_CACHE_MAX_AGE = 12 * 3600.0   # 抢救状态缓存最旧 12h 才采信（超过就不拿旧状态误判）
 
 
 def _now_date() -> str:
@@ -186,9 +191,44 @@ class SigninEngine:
             ok, msg = fn(ctx)
         except Exception as err:  # noqa: BLE001
             ok, msg = False, f"{'签到' if kind == 'sign' else '模拟登录'}失败：{err}"
+            # ★ 19.17.24：站点故障（5xx + 监护室抢救中）→ 跳过不告警
+            down = self._site_down_skip(kind, site_id, site, name, str(err))
+            if down is not None:
+                return down
         self._budget_spend(site_id, _cap_kind)
         msg = str(msg or ("成功" if ok else "失败"))
         return self._store_result(kind, site_id, name, bool(ok), f"[专用] {msg}", handler=hname)
+
+    def _site_down_skip(self, kind: str, site_id: Any, site: Any, name: str,
+                        err: Any) -> Optional[Dict[str, Any]]:
+        """★ 站点故障降噪：HTTP 5xx + 监护室确认抢救中 → skipped（不刷红/不告警/不重试）。
+
+        只认「外部站点挂了」这一种：必须是 HTTP 5xx，且监护室（savept.icu）缓存里
+        明确把这个域名列为抢救中。Cookie 失效、解析失败、2xx 内容异常一概不走这里。
+        返回落好的 skipped 行；不满足条件返回 None（调用方照旧记失败）。
+        """
+        if not _HTTP_5XX_RE.search(str(err or '')):
+            return None
+        rescue = None
+        try:
+            fn = getattr(self._plugin, 'anniv_rescue_of', None)
+            if callable(fn):
+                rescue = fn(getattr(site, 'domain', '') or '', name,
+                            max_age=_RESCUE_CACHE_MAX_AGE)
+        except Exception:  # noqa: BLE001
+            rescue = None
+        if not rescue:
+            return None
+        hours = int(rescue.get('rescue_hours') or 0)
+        last = str(rescue.get('last_normal') or '')
+        msg = '站点故障暂跳过（监护室抢救中'
+        if hours:
+            msg += f'已 {hours} 小时'
+        if last:
+            msg += f'，最后正常 {last}'
+        msg += '）；站点恢复后自动继续'
+        self._log(f'{name} 站点故障跳过：{err}', 'debug')
+        return self._store_result(kind, site_id, name, False, msg, skipped=True)
 
     def _get_text(self, site_id: Any, page: str, kind: str = "signin") -> Tuple[str, Optional[str], int]:
         """抓站点页（★ 3.38.0：站点请求只出自采集模块 collect，配额/熔断都在那边）。"""
@@ -489,6 +529,10 @@ class SigninEngine:
             # ★ 配额类（次数上限/预算不足）是「今天不再试」，不是签到失败 → 标 skipped（不刷红）
             if any(k in err_s for k in ("已达上限", "预算不足", "每日访问次数", "今日访问")):
                 return self._store_result("sign", site_id, name, False, f"未执行：{err_s}", skipped=True)
+            # ★ 19.17.24：站点故障（5xx + 监护室抢救中）→ 跳过不告警
+            down = self._site_down_skip("sign", site_id, site, name, f"{err_s} HTTP {status}")
+            if down is not None:
+                return down
             return self._store_result("sign", site_id, name, False, f"签到失败：{err_s}")
         # ★ 3.38.0：页面 → 事实的解析归采集模块（这里只做"该不该记/怎么记"的判断）
         got = parse_signin(text)
@@ -555,7 +599,12 @@ class SigninEngine:
             # 采集通道拿不到 → 有专用处理器就用它兜底
             if h is not None:
                 return self._run_handler("login", site, h, site_id, name)
-            msg = f"模拟登录失败：{got.get('error') or '抓取失败'}"
+            raw_err = str(got.get('error') or '抓取失败')
+            msg = f"模拟登录失败：{raw_err}"
+            # ★ 19.17.24：站点故障（5xx + 监护室抢救中）→ 跳过不告警
+            down = self._site_down_skip("login", site_id, site, name, raw_err)
+            if down is not None:
+                return down
             return self._store_result("login", site_id, name, False, msg)
         if not got.get("logged_in") and not (got.get("ratio") or got.get("bonus")):
             return self._store_result("login", site_id, name, False, "Cookie 已失效或未登录")
@@ -709,6 +758,21 @@ class SigninEngine:
             return {"ok": False, "message": f"未选择{label}站点", "results": []}
         results: List[Dict[str, Any]] = []
         for sid in ids:
+            # ★ 19.17.25：站点软下线 → 直接跳过（不请求、不告警、不进失败数）
+            try:
+                _off = getattr(self._plugin, 'site_is_offline', None)
+                if callable(_off) and _off(sid):
+                    site = self._site(sid)
+                    results.append({
+                        "site_id": sid,
+                        "site_name": _site_name(site, sid),
+                        "ok": False,
+                        "skipped": True,
+                        "message": f"站点已下线（跳过{label}）",
+                    })
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
             if not force and self.already_done(kind, sid):
                 site = self._site(sid)
                 results.append({

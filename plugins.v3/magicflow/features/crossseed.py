@@ -694,6 +694,16 @@ class CrossSeedMixin:
         a_id = int(getattr(task, "site_id", 0) or 0)
         a_dom = str(getattr(task, "site_domain", "") or "").strip().lower()
         _banned = set(self._cs_ban_map().keys())        # ★ 被流量兜底拉黑的站不再作为来源
+        # 19.17.26：已软下线的站不能当来源（一次读下线表，别在循环里逐站读 KV）
+        _off = {}
+        try:
+            _off_fn = getattr(self, '_offline_map', None)
+            _off = _off_fn() if callable(_off_fn) else {}
+        except Exception:  # noqa: BLE001
+            _off = {}
+        _off_doms = [str((v or {}).get('domain') or '').strip().lower() for v in (_off or {}).values()]
+        _off_doms = [d for d in _off_doms if d]
+        _off_ids = set(str(k) for k in (_off or {}).keys())
         pool: List[int] = []
         dom_by_id: Dict[int, str] = {}
         for site in sites:
@@ -704,6 +714,12 @@ class CrossSeedMixin:
             if dom and dom in _banned:
                 continue          # 已被流量兜底拉黑
             if getattr(site, "is_active", True) is False:
+                continue
+            # 19.17.26：已软下线的站不能当来源（站都挂了，去抓只会白耗 PV / 报错）
+            if _off_ids and str(sid) in _off_ids:
+                continue
+            if _off_doms and dom and any(
+                    dom == _d or dom.endswith('.' + _d) or _d.endswith('.' + dom) for _d in _off_doms):
                 continue
             pool.append(sid)
             dom_by_id[sid] = dom

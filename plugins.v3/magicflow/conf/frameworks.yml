@@ -227,6 +227,12 @@ api_channels:
         path: /torrent/genDlToken
         body: form
         param: id
+      # ★ 19.16.89：官方订阅链接的**签发**入口（不需要 Cookie，只要 apikey）。
+      #   query 全算进 sign，所以 pageSize/tkeys 必须在签发时一起报，事后改一个字符
+      #   都会「簽名錯誤」 —— 这就是「馒头中文副标题丢了」只能重签、不能补参的根因。
+      rss_genlink:
+        path: /rss/genlink
+        body: json
     # ★ 5.8.0：馒头没有「网页考核区块」这类可抓的结构，但官方新人考核标准是**固定阈值**
     #   （wiki 帳號規則：上傳>30G、下載>15G、做種獲得魔力>6000，注册后 30 天；任一不达标=禁用）
     #   数据全部来自**官方 API 白名单** `/member/profile` → 合规，不读网页会话。

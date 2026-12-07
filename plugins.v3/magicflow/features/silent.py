@@ -1687,7 +1687,8 @@ class SilentMixin:
                 self._log(f"H&R:规则库站名映射失败:{err}", "warning")
             # ② MoviePilot 站点表兜底（同名的**不覆盖**规则库结果）
             try:
-                for it in self._list_sites() or []:
+                # 19.17.26：站名映射要含已下线站（池里可能还有它的种，H&R 规则要能认名字）
+                for it in self._list_sites_all() or []:
                     _n = str((it or {}).get("name") or "").strip()
                     _d = str((it or {}).get("domain") or "").strip().lower()
                     if _n and not cache.get(_n):

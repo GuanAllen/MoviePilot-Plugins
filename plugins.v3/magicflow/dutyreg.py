@@ -72,6 +72,7 @@ from .tags import (
     STATE_MUSIC,
     STATE_ONDEMAND,
     STATE_RECOMMEND,
+    STATE_RSS,
     STATE_SILENT,
 )
 
@@ -81,6 +82,7 @@ __all__ = [
     "ID_HR_HOST",
     "ID_MUSIC",
     "ID_ONDEMAND",
+    "ID_RSS",
     "ID_CROSSSEED",
     "ID_SILENT_HOST",
     "KIND_TASK",
@@ -123,6 +125,7 @@ ID_CLAIM = "__claim__"            # 认领保种（站点认领名单）
 ID_HR_HOST = "__hr_host__"        # H&R 保种（欠债派生）
 ID_MUSIC = "__music__"            # 音乐线（在途管道）
 ID_ONDEMAND = "__ondemand__"      # 点播（在途管道）
+ID_RSS = "__rss__"                # 站点新种（在途管道）★ 19.16.92
 ID_CROSSSEED = "__crossseed__"    # 跨站取种（真任务，承接下载）
 ID_SILENT_HOST = "__silent_host__"  # 静默托管（默认落点，非名单驱动）
 
@@ -200,6 +203,14 @@ DUTIES: Tuple[DutySpec, ...] = (
         priority=70, lease_days=0,
         aliases=("ondemand", "点播下载"),
         desc="点播加种即挂；settle 摘职务回静默池",
+    ),
+    # ★ 19.16.92：站点新种下完要「转资源 + 管 H&R + 管种子」，与点播同为在途管道。
+    #   priority=70 与点播同级 → H&R（80/95）照常从这里挑人，认领（90/95）同理。
+    DutySpec(
+        id=ID_RSS, name="新种下载", state=STATE_RSS, kind=KIND_PIPE,
+        priority=70, lease_days=0,
+        aliases=("rss", "新种", "站点新种"),
+        desc="站点新种点下载即挂；下完转资源（可按次选是否整理入库）后摘职务回静默",
     ),
     # ---- 真任务（task）：职务由 task_type 派生，无固定 id —— 默认不抢 ----
     DutySpec(

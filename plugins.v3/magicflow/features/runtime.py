@@ -149,7 +149,8 @@ class RuntimeMixin:
         """PV 账本快照(供 /pv 端点与看板)。站点名尽量补上。"""
         names: Dict[str, str] = {}
         try:
-            for row in self._list_sites() or []:
+            # 19.17.26：站名映射含已下线站（PV 账本里还有它的历史行，别退化成裸 id）
+            for row in self._list_sites_all() or []:
                 names[str(row.get("id"))] = str(row.get("name") or row.get("domain") or "")
         except Exception:  # noqa: BLE001
             pass

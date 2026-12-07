@@ -24,7 +24,7 @@ from app.schemas import Response
 from ..common import CREDS_KEY, RSS_PASSKEY_KEY
 
 _CRED_FIELDS = ("passkey", "rss_url", "apikey", "template", "uid")
-_SECRET_Q_RE = re.compile(r"(passkey|rssToken|token|apikey|key)=([^&]+)", re.I)
+_SECRET_Q_RE = re.compile(r"(passkey|rssToken|token|apikey|key|sign|t|uid)=([^&]+)", re.I)
 # ★ 19.16.51：NexusPHP 家族的登录令牌 c_secure_pass=<base64(json)>.<hmac>
 _COOKIE_PASS_RE = re.compile(r"(?:^|;\s*)c_secure_pass\s*=\s*([^;]+)", re.I)
 # 临期阈值：7 天内提醒换 cookie（短效站点曾经出现过 15 分钟的 token）

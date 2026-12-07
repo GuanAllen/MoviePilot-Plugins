@@ -218,6 +218,45 @@ def _is_manual_settled(bill: Any) -> bool:
         str(bill.get("settlement_method") or "") == HR_MANUAL_SETTLE
 
 
+def _hr_pending_voidable(bill: Any, verdict: Any, complete_ratio: float) -> bool:
+    """★ 19.17.21：「没下完就删」的 pending 账单是否该立即作废（墓碑）。
+
+    pending 是「义务自下载完成起算」的观测态：不算欠、不拦删、不进 owed。种没下完
+    就被删，义务永远不会起算，留着只是一条永远等不到站端 clear 的「待起表」僵尸。
+    19.12.40 的「默认保留」是为了保护 active/breached 的真欠债，不是为保护这种
+    从未起表的账。
+
+    四道保护（缺一不可）：
+      ① 只动 ``pending``（active/breached/settled/void 一律不碰）；
+      ② 人工结清不动；
+      ③ 站端明确 ``owed`` 不动（站端权威优先）；
+      ④ 进度未达完成阈值 且 ``seeded_h≈0``（确实没起表）。
+
+    作废走墓碑（``HR_BILLS_VOID_REOPEN_DAYS``），期间同 hash 重新下载会自动重开。
+    """
+    if not isinstance(bill, dict):
+        return False
+    if str(bill.get("state") or "") != BILL_STATE_PENDING:
+        return False
+    if _is_manual_settled(bill):
+        return False
+    if str(verdict or "") == "owed":
+        return False
+    try:
+        _pg = float(bill.get("progress") or 0.0)
+    except (TypeError, ValueError):
+        _pg = 0.0
+    try:
+        _sh = float(bill.get("seeded_h") or 0.0)
+    except (TypeError, ValueError):
+        _sh = 0.0
+    try:
+        _thr = float(complete_ratio)
+    except (TypeError, ValueError):
+        _thr = 1.0
+    return (_pg + 1e-9) < _thr and (_sh + 1e-9) < 1.0
+
+
 def _manual_void_override_ok(manual_override: Any) -> Dict[str, Any]:
     """校验「作废一张人工结清账单」的授权凭证；无效返回 ``{}``（= 拒绝）。
 
@@ -2004,7 +2043,8 @@ class HrBillsMixin:
             pass
         out: Dict[str, int] = {}
         try:
-            for row in (self._list_sites() or []):
+            # 19.17.26：含已下线站（作废墓碑里还留着它的账单行，域名→id 要能对上）
+            for row in (self._list_sites_all() or []):
                 try:
                     d = self._hrbills_norm_domain((row or {}).get("domain") or "")
                     if d:
@@ -2962,6 +3002,14 @@ class HrBillsMixin:
                     _void_auto(h, _guard, "site_no_longer_owed_auto",
                                "站端明确 clear 且缺席超过宽限期 → 自动作废（墓碑保留）")
                     continue
+                # ★ 19.17.21：「没下完就删」的 pending → 立即作废墓碑（判据见
+                #   `_hr_pending_voidable`：只动 pending、人工结清/站端 owed 不碰、
+                #   必须进度未达完成阈值且未起表；墓碑 30 天内重下可自动重开）。
+                if _hr_pending_voidable(b, _gv,
+                                        self._hr_complete_ratio(str(b.get("site") or ""))):
+                    if _void_auto(h, _guard, "pending_removed_before_start",
+                                  "未下完即删（pending、进度未达完成阈值、未起表）→ 作废墓碑（30 天内重下可重开）"):
+                        continue
                 if _cas_patch(h, _guard, **_gone):
                     if _is_manual_settled(b):
                         manual_kept += 1

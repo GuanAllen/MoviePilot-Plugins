@@ -143,6 +143,15 @@ class SiteOpsMixin:
         for sh in site_hosts:
             if host == sh or host.endswith("." + sh) or sh.endswith("." + host):
                 return True
+            # ★ 19.16.87：官方 RSS 子域（馒头 kp.m-team.cc → rss.m-team.cc）。
+            #   只放行 `rss.<站点主域>` 这一位兄弟域，不放行任意同根子域，避免扩大 SSRF 面。
+            # ★ 19.16.95：订阅里的封面在 `img.<主域>`（img.m-team.cc），同一条道理放行
+            #   —— 仍然只认**这两个固定前缀**，不是任意兄弟域。
+            parts = sh.split(".")
+            if len(parts) >= 3:
+                root = ".".join(parts[-2:])
+                if host in (f"rss.{root}", f"img.{root}"):
+                    return True
         return False
 
     RULES_PROBE_STATE_KEY = "rules_probe_state"

@@ -73,6 +73,14 @@ class LiveMixin:
           `live_watch` 走 `enabled_only=True`，不因此多打闲置站点。
         """
         out: Dict[int, Dict[str, Any]] = {}
+        # 19.17.26：已软下线站不出现在实时站点清单（简历 / 站点流量）。它的任务是我们
+        #   主动留着的（数据全留），不能因此又把站拉回列表。
+        try:
+            _off_fn = getattr(self, '_offline_map', None)
+            _off = _off_fn() if callable(_off_fn) else {}
+        except Exception:  # noqa: BLE001
+            _off = {}
+        _off_ids = set(str(k) for k in (_off or {}).keys())
         try:
             stats_by_id = self._runtime_stats_bulk(list(self._task_configs.values()))
         except Exception:  # noqa: BLE001
@@ -87,6 +95,8 @@ class LiveMixin:
             except (TypeError, ValueError):
                 sid = 0
             if not sid or (only_site_id and sid != int(only_site_id)):
+                continue
+            if _off_ids and str(sid) in _off_ids:
                 continue
             item = out.setdefault(
                 sid,

@@ -65,9 +65,10 @@ FEATURES: tuple = (
                 note="把在做的种在站点侧认领换权益（默认关；写动作需确认）"),
     FeatureSpec("bonus", "魔力兑换", SCOPE_VIEW, api="/bonus/exchange",
                 note="各站当前魔力 + 上传量/邀请名额/临时邀请兑换项看板（只读）；手动兑换需 confirm=1，提交前重抓页面核对"),
-    FeatureSpec("rss", "RSS", SCOPE_GLOBAL, api="/rss",
+    FeatureSpec("rss", "订阅凭据", SCOPE_GLOBAL, api="/rss",
                 note="手动维护各站 RSS passkey（MP 站点配置无该字段，魔流自存）；"\
-                     "RSS/API Key 在 MP 站点配置里填、自动复用；可一键同步回写 MP（confirm=1）"),
+                     "RSS/API Key 在 MP 站点配置里填、自动复用；可一键同步回写 MP（confirm=1）；"\
+                     "签名 token 型站点的订阅链接由 rss_renew_watch 到期前自动续期（19.16.74）"),
     FeatureSpec("silent", "静默池", SCOPE_GLOBAL, api="/silent/pool",
                 note="无主种池：静默-新/资源/普通 + H&R 保挂 + 记录（由常驻「静默托管」worker 承担）"),
     FeatureSpec("sitereport", "站点报表", SCOPE_VIEW, api="/site/seeds",

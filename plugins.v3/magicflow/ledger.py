@@ -162,18 +162,31 @@ class LedgerBackend:
             sess.close()
         # ★ 2026-10-11：旧行一次性回填 —— 合并前的 ``lib_*`` 4 列 → ``library`` JSON。
         #   幂等（只补 ``library IS NULL``）；孤儿列若已被物理删除 → 静默跳过（不阻断启动）。
+        # ★ 2026-12-03：先核对 4 个旧列是否还在，不在就整段跳过 —— 旧实现直接跑 UPDATE，
+        #   会被 MP 的数据库诊断钩子记成 UndefinedColumn（每次启动一条 ERROR）。
+        legacy_columns = ("lib_first_at", "lib_updated", "lib_path", "lib_media_id")
         try:
-            _bs = self._session()
+            _hs = self._session()
             try:
-                _bs.execute(text(
-                    "UPDATE mf_resource SET library = json_build_object("
-                    "'first_at', lib_first_at, 'updated', lib_updated, "
-                    "'path', lib_path, 'media_id', lib_media_id) "
-                    "WHERE library IS NULL AND (lib_first_at IS NOT NULL OR lib_updated IS NOT NULL "
-                    "OR lib_path IS NOT NULL OR lib_media_id IS NOT NULL)"))
-                _bs.commit()
+                _conn = _hs.connection()
+                try:
+                    _have = {c["name"] for c in sa_inspect(_conn).get_columns("mf_resource")}
+                except Exception:  # noqa: BLE001
+                    _have = set()
             finally:
-                _bs.close()
+                _hs.close()
+            if all(name in _have for name in legacy_columns):
+                _bs = self._session()
+                try:
+                    _bs.execute(text(
+                        "UPDATE mf_resource SET library = json_build_object("
+                        "'first_at', lib_first_at, 'updated', lib_updated, "
+                        "'path', lib_path, 'media_id', lib_media_id) "
+                        "WHERE library IS NULL AND (lib_first_at IS NOT NULL OR lib_updated IS NOT NULL "
+                        "OR lib_path IS NOT NULL OR lib_media_id IS NOT NULL)"))
+                    _bs.commit()
+                finally:
+                    _bs.close()
         except Exception as err:  # noqa: BLE001
             self._log(f"账本:library 回填跳过:{err}", "warning")
 

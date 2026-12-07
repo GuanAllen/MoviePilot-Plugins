@@ -458,6 +458,11 @@ class SettingsMixin:
         self._hidden_tiles = [
             str(x).strip() for x in (getattr(payload, "hidden_tiles", None) or []) if str(x or "").strip()
         ]
+        # ★ 19.16.95：「9kg」板块开关。payload 里没有这个字段（旧前端）→ **保持原值**，
+        #   不能用默认 True 覆盖 —— 那等于用户关掉之后，随便谁保存一次设置又被打开。
+        _r9 = getattr(payload, "rss9kg_enabled", None)
+        if _r9 is not None:
+            self._rss9kg_enabled = bool(_r9)
         self._save_config()
         self._apply_runtime_settings()
         self._refresh_scheduler()

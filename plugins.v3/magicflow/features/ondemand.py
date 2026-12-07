@@ -537,24 +537,45 @@ class OnDemandMixin:
 
     # ------------------------------------------------------------ 15.8.4 点播伪任务（__ondemand__）
 
+    def _media_assign(self, hashes: Any, kind: str = "ondemand", *,
+                      site: str = "", sub: str = "", reason: str = "") -> int:
+        """按 ``kind`` 把在途种挂到对应伪任务（音乐线 / 点播 / 站点新种共用）。
+
+        ★ 19.16.92：原先 ``_od_assign`` 里写死 ``kind="ondemand"``；新种要走同一条流水线，
+        差异只有「归哪个伪任务」，所以把 kind → (task_id, task_name) 的映射单独提出来。
+        真值源仍是 ``common.py``（它转发 ``dutyreg``），这里只做惰性导入，离线桩只给部分常量也不炸。
+        """
+        from .. import common as _c  # 惰性导入（离线测试桩可能只给需要的几个常量）
+        pairs = {
+            "ondemand": (getattr(_c, "ONDEMAND_TASK_ID", "__ondemand__"),
+                         getattr(_c, "ONDEMAND_TASK_NAME", "点播")),
+            "rss": (getattr(_c, "RSS_TASK_ID", "__rss__"),
+                    getattr(_c, "RSS_TASK_NAME", "新种下载")),
+        }
+        tid, tname = pairs.get(str(kind or "").strip().lower(), pairs["ondemand"])
+        return duty_assign(self, hashes, kind=kind, task_id=tid, task_name=tname,
+                           site=site, sub=sub, reason=reason)
+
     def _od_assign(self, hashes: Any, *, site: str = "", sub: str = "", reason: str = "") -> int:
         """★ 19.10.11：薄委托 → ``tags.duty_assign(kind="ondemand")``。
 
-        音乐/点播是**同一条流水线**（搜→下→挂职务→入库），只差媒体 type ——
+        音乐/点播/新种是**同一条流水线**（搜/挑→下→挂职务→入库），只差媒体 type ——
         挂职务的唯一实现已收归 ``tags.duty_assign``，差异全在 ``tags.MEDIA_KINDS``。
         本方法名保留（调用点与测试不动），仅作 ``kind="ondemand"`` 的别名。
         """
-        from ..common import ONDEMAND_TASK_ID, ONDEMAND_TASK_NAME  # 惰性导入（离线测试桩只给这两个）
-        return duty_assign(self, hashes, kind="ondemand",
-                           task_id=ONDEMAND_TASK_ID, task_name=ONDEMAND_TASK_NAME,
-                           site=site, sub=sub, reason=reason)
+        return self._media_assign(hashes, "ondemand", site=site, sub=sub, reason=reason)
 
     def _od_release(self, hashes: Any, *, reason: str = "") -> int:
         """★ 15.8.4：点播结算（下完转资源）后，把种从 ``__ondemand__`` 释放回静默。
 
         退「点播」职务标签 + 清账本 ``taken_by/task`` → 回静默闸管辖（此后按资源身份入池 paused）。
+
+        ★ 19.16.92：新种（``__rss__``）走同一套释放 —— 两者都是「在途管道」，
+        结算后都该回静默；只认这两个宿主，别的岗位（H&R/保种/认领/刷流）已被接管就不抢。
         """
-        from ..common import ONDEMAND_TASK_ID  # 惰性导入
+        from .. import common as _c  # 惰性导入
+        _owners = ("", str(getattr(_c, "ONDEMAND_TASK_ID", "__ondemand__")),
+                   str(getattr(_c, "RSS_TASK_ID", "__rss__")))
         hs = [hashes] if isinstance(hashes, str) else list(hashes or [])
         hs = [str(h or "").strip().lower() for h in hs if str(h or "").strip()]
         if not hs:
@@ -570,7 +591,7 @@ class OnDemandMixin:
         for h in hs:
             hh = str(h or "").strip().lower()
             _rec = store.get(hh) or {}
-            if str(_rec.get("taken_by") or "") not in ("", ONDEMAND_TASK_ID):
+            if str(_rec.get("taken_by") or "") not in _owners:
                 continue  # 已被别的宿主接管，不抢
             live = (snap or {}).get(hh)
             cur = [str(x).strip() for x in (getattr(live, "tags", None) or [])] if live is not None else []
@@ -603,23 +624,30 @@ class OnDemandMixin:
         return n
 
     def _ondemand_duty_reconcile(self) -> Dict[str, int]:
-        """★ 15.8.4：点播「点播」职务对账（每 Check 轮一次，廉价）。
+        """★ 15.8.4：在途管道职务对账（每 Check 轮一次，廉价）。点播与新种共用。
 
-        ① pending 里未挂 ``__ondemand__`` 的 → 补挂（防漏）；
-        ② 挂了 ``__ondemand__`` 但已不在 pending（已结算/被移除）的 → 释放回静默（防占）。
+        ① pending 里未挂对应伪任务的 → 补挂（防漏；按行上的 ``kind`` 归位）；
+        ② 挂了管道伪任务但已不在 pending（已结算/被移除）的 → 释放回静默（防占）。
         """
-        from ..common import ONDEMAND_TASK_ID  # 惰性导入
-        pend = set((self._ondemand_all() or {}).keys())
+        from .. import common as _c  # 惰性导入
+        rows = self._ondemand_all() or {}
+        pend = set(rows.keys())
+        groups: Dict[str, List[str]] = {}
+        for hh, info in rows.items():
+            _k = str((info or {}).get("kind") or "ondemand").strip().lower() or "ondemand"
+            groups.setdefault(_k, []).append(hh)
         try:
             items = self._tag_state().items() or {}
         except Exception:  # noqa: BLE001
             return {"assigned": 0, "released": 0}
-        # ★ 15.8.6：把**所有** pending 交给 ``_od_assign``——它按「账本已挂 **且** qB 职务标签
-        #   在位」幂等过滤（治「加种抢先于 qB 登记」的漏标），本函数不再自带快照。
-        to_assign = list(pend)
+        _pipe_ids = (str(getattr(_c, "ONDEMAND_TASK_ID", "__ondemand__")),
+                     str(getattr(_c, "RSS_TASK_ID", "__rss__")))
         to_release = [th for th, rec in items.items()
-                      if str((rec or {}).get("taken_by") or "") == ONDEMAND_TASK_ID and th not in pend]
-        a = self._od_assign(to_assign, reason="对账补挂") if to_assign else 0
+                      if str((rec or {}).get("taken_by") or "") in _pipe_ids and th not in pend]
+        a = 0
+        for _kind, hs in groups.items():
+            if hs:
+                a += int(self._media_assign(hs, _kind, reason="对账补挂") or 0)
         r = self._od_release(to_release, reason="对账释放") if to_release else 0
         return {"assigned": a, "released": r}
 
@@ -732,7 +760,9 @@ class OnDemandMixin:
             if _i and _i not in ids:
                 ids.append(_i)
         if ids:
-            return ids
+            # 19.17.26：显式传的旧 id 也要剔掉已下线站，别拿死站去搜
+            _drop = getattr(self, "_drop_offline_ids", None)
+            return _drop(ids) if callable(_drop) else ids
         try:
             for it in self._list_sites() or []:
                 _i = int((it or {}).get("id") or 0)
@@ -740,7 +770,8 @@ class OnDemandMixin:
                     ids.append(_i)
         except Exception as e:  # noqa: BLE001
             self._log(f"点播:列出站点失败: {e}", "warning")
-        return ids
+        _drop = getattr(self, "_drop_offline_ids", None)
+        return _drop(ids) if callable(_drop) else ids
 
     def _ondemand_search(self, keyword: str, site_ids: List[int],
                          page: int = 0) -> List[Dict[str, Any]]:
@@ -1169,20 +1200,35 @@ class OnDemandMixin:
 
     def _ondemand_download(self, row: Dict[str, Any], task: Any = None,
                            title: str = "", year: str = "",
-                           content: Optional[bytes] = None) -> Dict[str, Any]:
-        """落种（点播通道）→ ★ 19.10.11：核心收归 ``tags.media_grab``，本方法只做点播尾段。
+                           content: Optional[bytes] = None, *,
+                           kind: str = "ondemand", save_path: str = "",
+                           want_import: bool = True) -> Dict[str, Any]:
+        """落种（媒体线）→ ★ 19.10.11：核心收归 ``tags.media_grab``，本方法只做尾段。
 
         ``content`` 给了就不再取一次 .torrent（★ 17.2.0 直连加种复用取种结果）。
-        尾段 = 挂 ``__ondemand__`` 伪任务 + inflight 槽 + 历史落一条 —— 那才是点播真差异。
+        尾段 = 挂伪任务 + inflight 槽 +（点播）历史落一条 —— 那才是各条线的真差异。
+
+        ★ 19.16.92：``kind="rss"`` = 「站点新种」。与点播同一条流水线，三处不同：
+          · 挂 ``__rss__`` 而不是 ``__ondemand__``（统计与清单分开）；
+          · inflight 槽带 ``kind/want_import``，结算时按它决定要不要整理入库；
+          · **不写点播历史** —— 点播清单只该有用户点过的片。
         """
+        _kind = str(kind or "ondemand").strip().lower() or "ondemand"
+        _is_rss = _kind == "rss"
+        _label = "新种" if _is_rss else "点播"
         want_dl = str(getattr(task, "downloader", "") or "").strip() or "qbittorrent"
-        save_path = str(getattr(task, "save_path", "") or "") if task is not None else ""
-        if not save_path:
-            save_path = self._ondemand_default_save_path()
-        if not save_path:
+        dest = str(save_path or "").strip()
+        if not dest:
+            dest = str(getattr(task, "save_path", "") or "") if task is not None else ""
+        if not dest:
+            try:
+                dest = str(self._ondemand_default_save_path() or "")
+            except Exception:  # noqa: BLE001
+                dest = ""
+        if not dest:
             return {"ok": False, "code": "no_save_path",
-                    "message": "没有可用的保存目录：请在弹窗上方选一个任务，或到「设置 → 下载目录」填「任务保存目录」"}
-        res = media_grab(self, row, save_path, kind="ondemand",
+                    "message": "没有可用的保存目录：请在弹窗里选一个目录，或到「设置 → 下载目录」填「任务保存目录」"}
+        res = media_grab(self, row, dest, kind=_kind,
                          content=content, downloader_name=want_dl,
                          pv_gate=False, infohash=info_hash)
         if not res.get("ok"):
@@ -1190,13 +1236,13 @@ class OnDemandMixin:
                     "message": str(res.get("message") or "添加失败")}
         h = res["hash"]
         site_name = str(row.get("site_name") or "")
-        # ★ 15.8.4：加种即挂 __ondemand__ 伪任务（职务=点播）→ 未下完不被静默池删/暂停
+        # ★ 15.8.4：加种即挂管道伪任务（点播/新种）→ 未下完/未理完不被静默池删/暂停
         try:
-            self._od_assign([h], site=site_name, sub=SUB_RESOURCE, reason="加种")
+            self._media_assign([h], _kind, site=site_name, sub=SUB_RESOURCE, reason="加种")
         except Exception as _oae:  # noqa: BLE001
-            self._log(f"点播:挂伪任务失败 {h[:12]}: {_oae}", "warning")
-        # ★ 16.0.1：同时写「点播 inflight」槽 → 静默闸 _silent_audit 跳过
-        #   （只靠 _od_assign 写账本会撞「qB 还没登记新种」的竞态 → 在途种被判违规补暂停）
+            self._log(f"{_label}:挂伪任务失败 {h[:12]}: {_oae}", "warning")
+        # ★ 16.0.1：同时写 inflight 槽 → 静默闸 _silent_audit 跳过
+        #   （只靠伪任务写账本会撞「qB 还没登记新种」的竞态 → 在途种被判违规补暂停）
         # ★ 19.16.5：中文名与发布名分两栏落库 —— 清单显示中文，季集仍要从发布名里抽
         _od_cn = str(row.get("cn_title") or "").strip()
         if not _od_cn and _od_has_cjk(title):
@@ -1204,6 +1250,7 @@ class OnDemandMixin:
         _od_en = str(row.get("title") or "").strip()
         try:
             self._ondemand_mark(h, {
+                "kind": _kind,
                 "title": str(row.get("title") or ""),
                 "cn_title": _od_cn,
                 "en_title": _od_en,
@@ -1212,10 +1259,16 @@ class OnDemandMixin:
                 "site_id": int(row.get("site") or 0),
                 "free": is_freeleech(row.get("downloadvolumefactor")),
                 "hit_and_run": bool(row.get("hit_and_run")),
+                # ★ 19.16.92：新种专用 —— 结算时要不要整理入库（弹窗可单条关掉）
+                "want_import": bool(want_import),
+                "stage": "downloading",
             })
         except Exception as _ome:  # noqa: BLE001
-            self._log(f"点播:inflight 槽落盘失败 {h[:12]}: {_ome}", "warning")
-        # 17.1.0：点播时落一条历史记录（清单只读它，此后不再现算/回查）
+            self._log(f"{_label}:inflight 槽落盘失败 {h[:12]}: {_ome}", "warning")
+        # 17.1.0：落一条历史记录（清单只读它，此后不再现算/回查）。
+        # ★ 19.16.93：**新种也落**（带 ``kind="rss"``）—— 19.16.92 只在 pending 里有它，
+        #   下完一摘就人间蒸发，界面上想回头看某条下没下/入没入库都无从查起；
+        #   两条清单各按 ``kind`` 过滤（点播看 ``ondemand``，新种看 ``rss``），互不串台。
         try:
             _odf = is_freeleech(row.get("downloadvolumefactor"))
             _ods = site_name or str(int(row.get("site") or 0))
@@ -1224,6 +1277,7 @@ class OnDemandMixin:
                 # ★ 19.16.5：`title` 存**发布名**（季集/版本差异都在里面），中文名单独一栏
                 #   （`cn_title`）。展示时由 `_ondemand_hist_row` 合成，别再让两栏互相顶替——
                 #   顶替后中文名不带季集，同剧 10 季在清单里长得一模一样。
+                "kind": _kind,
                 "title": str(_od_en or _od_cn or ""),
                 "cn_title": _od_cn,
                 "en_title": _od_en,
@@ -1241,16 +1295,18 @@ class OnDemandMixin:
                 "media_id": str(row.get("media_id") or ""),
                 "media_source": str(row.get("media_source") or ""),
                 "media_type": str(row.get("media_type") or ""),
+                # ★ 19.16.93：新种按次选「入不入库」，清单上要能如实说明
+                "want_import": bool(want_import),
                 "stage": "downloading",
                 "added_at": time.time(),
                 "settled_at": 0.0,
                 "in_library": False,
             })
         except Exception as _ohe:  # noqa: BLE001
-            logger.warning(f"魔流点播历史写入跳过 {h[:12]}: {_ohe}")
+            logger.warning(f"魔流{_label}历史写入跳过 {h[:12]}: {_ohe}")
         return {
-            "ok": True, "hash": h, "tag": res.get("tag") or "",
-            "site": int(row.get("site") or 0), "save_path": save_path,
+            "ok": True, "hash": h, "tag": res.get("tag") or "", "kind": _kind,
+            "site": int(row.get("site") or 0), "save_path": dest,
         }
 
     def _ondemand_add(self, query: str = "", site_ids: str = "", pick: str = "",
@@ -1497,6 +1553,14 @@ class OnDemandMixin:
                 _prog = 0.0
             if _prog < 0.999:
                 continue
+            # ★ 19.16.92：点播与新种共用一条结算链，差异只有「挂哪个伪任务 / 要不要入库」。
+            _kind = str((info or {}).get("kind") or "ondemand").strip().lower() or "ondemand"
+            _is_rss = _kind == "rss"
+            _label = "新种" if _is_rss else "点播"
+            if _is_rss:
+                _nxt = float((info or {}).get("next_at") or 0)
+                if _nxt and time.time() < _nxt:
+                    continue          # 入库重试退避未到点，别每轮都去刷 MP
             gid = ""
             try:
                 gid = files.group_of(h)
@@ -1529,9 +1593,16 @@ class OnDemandMixin:
                         self._log(f"点播:无特征码也收尾 {h[:12]}（不建组，直接整理入库）")
             try:
                 if gid:
-                    files.set_identity(gid, SUB_RESOURCE, by="ondemand")
+                    files.set_identity(gid, SUB_RESOURCE,
+                                       by=("rss" if _is_rss else "ondemand"))
             except Exception as e:  # noqa: BLE001
-                self._log(f"点播:转资源失败 {h[:12]}: {e}", "warning")
+                self._log(f"{_label}:转资源失败 {h[:12]}: {e}", "warning")
+                continue
+            _title = str(info.get("title") or info.get("media") or "")
+            if _is_rss:
+                # ★ 19.16.92：新种按「这条下载时选没选入库」决定收尾方式；
+                #   入库失败不静默终局（留在 pending 里按退避重试），连续失败才退回静默。
+                done += self._rss_settle_one(h, info, gid, _title)
                 continue
             self._ondemand_unmark(h)
             # ★ 15.8.4：转资源即退「点播」职务 → 交回静默闸管辖
@@ -1540,7 +1611,6 @@ class OnDemandMixin:
             except Exception:  # noqa: BLE001
                 pass
             done += 1
-            _title = str(info.get("title") or info.get("media") or "")
             self._log(f"点播:转「资源」 {h[:12]} 「{_title}」")
             # ★ 2026-10-01：点播是「我要看这部片」→ 转资源后**顺手整理入库**
             #   （MP 手动整理：transfer_type=link → 硬链接进媒体库，种子照旧做种，不删不移）
@@ -1564,6 +1634,69 @@ class OnDemandMixin:
                 pass
         return dict({"settled": done}, **_retry)
 
+    def _rss_settle_one(self, h: str, info: Dict[str, Any], gid: str, title: str) -> int:
+        """★ 19.16.92：单个「站点新种」的收尾（转资源之后）。
+
+        与点播的差别只有一条：**入不入库是下载时定的**（``want_import``，弹窗可关，
+        给 AV/非影视留出口子）。三种结局：
+          · 关了入库 → 直接退职务回静默，资源账本照进（文件留在用户选的目录）；
+          · 入库成功 → 退职务回静默；
+          · 入库失败 → **不退职务**、留在 pending 按退避重试（在途种继续做种，
+            不会被静默闸暂停/清理）；连续失败 5 次才退回静默并告警。
+        """
+        _want = bool((info or {}).get("want_import", True))
+        _tries = int((info or {}).get("tries") or 0)
+
+        def _retire(reason: str) -> None:
+            """摘职务交回静默闸（成功入库 / 按选择不入库 / 失败放弃，三条路共用一份）。"""
+            self._ondemand_unmark(h)
+            try:
+                self._od_release([h], reason=reason)
+            except Exception:  # noqa: BLE001
+                pass
+            try:  # 转资源后入池即暂停（静默硬不变量；欠 H&R 时 __hr_host__ 会把人提走）
+                self._silent_pause_gate(h)
+            except Exception:  # noqa: BLE001
+                pass
+
+        def _hist(**fields: Any) -> None:
+            """★ 19.16.93：收尾时同步历史记录 —— 任务页要能回头看到「下完了、入没入库」。"""
+            try:
+                self._ondemand_history_update(h, stage="resource", **fields)
+            except Exception as _he:  # noqa: BLE001
+                logger.warning(f"魔流新种历史更新跳过 {h[:12]}: {_he}")
+
+        _ok, _msg = True, "未入库"
+        if _want:
+            _ok, _msg = self._ondemand_import_ex(h, gid, title, prefix="新种")
+        if _ok or not _want:
+            _hist(settled_at=time.time(), in_library=bool(_ok),
+                  import_msg=str(_msg or ""), retry_stop=True)
+            _retire("结算转资源")
+            self._log(f"新种:转「资源」 {h[:12]} 「{title}」"
+                      + ("（按选择未入库）" if not _want else "（已整理入库）"))
+            return 1
+        _n = _tries + 1
+        _next_at = time.time() + _OD_IMPORT_BACKOFF[min(_n, len(_OD_IMPORT_BACKOFF) - 1)]
+        _row = dict(info or {})
+        _row.update(
+            stage="resource", tries=_n, gid=str(gid or ""),
+            import_msg=str(_msg or "")[:200], next_at=_next_at,
+        )
+        if _n >= 5:
+            # 放弃：彻底交给静默闸。历史标 retry_stop，别再让全局补整理去刷 MP。
+            _hist(settled_at=time.time(), in_library=False,
+                  import_msg=f"连续失败 {_n} 次：{str(_msg or '')[:160]}", retry_stop=True)
+            _retire("入库放弃")
+            self._log(f"新种:入库连续失败 {_n} 次，先退回静默 {h[:12]}（{_msg}）", "warning")
+            return 1
+        # 重试中：任务页要如实显示「转好了资源，入库还差一步」，不能显示成已完成
+        _hist(in_library=False, import_msg=str(_msg or ""),
+              retry_n=_n, retry_at=_next_at, retry_stop=True)
+        self._ondemand_mark(h, _row)
+        self._log(f"新种:入库未完成 {h[:12]}（{_msg}），稍后重试（第 {_n} 次）", "warning")
+        return 0
+
     def _ondemand_import(self, h: str, gid: str = "", title: str = "") -> bool:
         """点播种转「资源」后整理入库（复用推荐链路的 MP ``TransferChain.manual_transfer``）。
 
@@ -1575,7 +1708,8 @@ class OnDemandMixin:
         return bool(ok)
 
     def _ondemand_import_ex(self, h: str, gid: str = "", title: str = "",
-                            media_hint: Optional[Dict[str, str]] = None) -> Tuple[bool, str]:
+                            media_hint: Optional[Dict[str, str]] = None, *,
+                            prefix: str = "点播") -> Tuple[bool, str]:
         """同 ``_ondemand_import``，但把 MP 的失败原因带回来（落进历史记录 → 用户可见）。
 
         失败原因是排障的唯一线索：以前只返回 bool，日志里只有「未整理」三个字，
@@ -1594,10 +1728,10 @@ class OnDemandMixin:
                 _h, {"title": str(title or ""), "group_id": str(gid or "")},
                 media_hint=media_hint)
         except Exception as e:  # noqa: BLE001
-            self._log(f"点播:整理入库异常 {_h[:12]}: {e}", "warning")
+            self._log(f"{prefix}:整理入库异常 {_h[:12]}: {e}", "warning")
             return False, f"整理异常:{e}"
         self._log(
-            f"点播:整理入库 {_h[:12]} 「{title}」→ {'完成' if ok else '未整理'} {msg or ''}"
+            f"{prefix}:整理入库 {_h[:12]} 「{title}」→ {'完成' if ok else '未整理'} {msg or ''}"
             + (f" [按下载期识别 {str((media_hint or {}).get('media_id'))[:12]}]"
                if (media_hint or {}).get("media_id") else "").rstrip()
         )
@@ -1635,6 +1769,11 @@ class OnDemandMixin:
             if str(r.get("stage") or "") == "resource"
             and not bool(r.get("in_library"))
             and (force or not bool(r.get("retry_stop")))
+            # ★ 19.16.93：**新种走自己的退避链**（`_rss_settle_one` 在 pending 里带
+            #   `next_at` 重试，不摘职务）。这里再挑一遍就是同一颗种两份整理请求，
+            #   日志会双写、「第 N 次」也会对不上。人工 `force=True` 全部重跑时仍放行，
+            #   给「已经放弃的那条」留一条人工补救路。
+            and (force or str(r.get("kind") or "ondemand").strip().lower() != "rss")
         ]
         if not todo:
             return {"retried": 0, "ok": 0, "fail": 0, "skipped": 0}
@@ -2018,9 +2157,13 @@ class OnDemandMixin:
         内部 ``_ts`` 仅用于排序，出清单前会剥掉。
         """
         base_ts = info.get("ts") or 0.0
+        _want_import = bool(info.get("want_import", True))
         row: Dict[str, Any] = {
             "hash": h,
             "module": "ondemand",
+            # ★ 19.16.93：在途行也带 kind / want_import —— 任务页要能区分「整理中」与
+            #   「按选择不入库」，不能都显示成「已转资源」。
+            "kind": str(info.get("kind") or "ondemand"),
             "stage": "gone", "stage_text": "已不在下载器",
             "title": str(info.get("title") or info.get("media") or ""),
             # ★ 19.16.5：与历史行同构（清单前端只认这一套字段）
@@ -2036,6 +2179,12 @@ class OnDemandMixin:
             "hit_and_run": bool(info.get("hit_and_run")),
             "in_qb": t is not None,
             "in_library": bool((rec or {}).get("in_library")),
+            "want_import": _want_import,
+            "import_msg": str(info.get("import_msg") or ""),
+            "tries": int(info.get("tries") or 0),
+            # ★ 19.16.94：qB 侧报错（实测最常见：保存目录在下载器容器里不存在/没权限，
+            #   进度永远 0%）。19.16.93 一律说「下载中」，用户看到 0% 不动还以为在排队。
+            "error": False,
             "save_path": "",
             "added_at": fmt_iso_ts(base_ts),
             "settled_at": fmt_iso_ts((rec or {}).get("identity_at")),
@@ -2061,12 +2210,27 @@ class OnDemandMixin:
         })
         if prog < 0.999:
             row["stage"] = "downloading"
-            row["stage_text"] = "下载中"
-            if spd > 0:
-                row["eta_s"] = int(left_gb * (1024 ** 3) / spd)
+            _bst = str(getattr(t, "state", "") or "")
+            if _bst in ("error", "missingFiles"):
+                # ★ 19.16.94：如实说「报错」，别再让它冒充「下载中」——
+                #   线上实测一颗种 0%、0 B/s 挂了 15 分钟，界面写着「下载中」。
+                row["error"] = True
+                row["stage_text"] = "下载器报错"
+            else:
+                row["stage_text"] = "下载中"
+                if spd > 0:
+                    row["eta_s"] = int(left_gb * (1024 ** 3) / spd)
         elif str((rec or {}).get("sub") or "") == SUB_RESOURCE:
             row["stage"] = "resource"
-            row["stage_text"] = "已转「资源」"
+            _tries = int(info.get("tries") or 0)
+            if not _want_import:
+                row["stage_text"] = "已转「资源」·按选择不入库"
+            elif bool((rec or {}).get("in_library")):
+                row["stage_text"] = "已转「资源」·已入库"
+            elif _tries:
+                row["stage_text"] = f"已转「资源」·入库重试 {_tries}"
+            else:
+                row["stage_text"] = "已转「资源」·整理中"
         else:
             row["stage"] = "settling"
             row["stage_text"] = "已下完，待转「资源」"
@@ -2137,9 +2301,14 @@ class OnDemandMixin:
             _title = f"{_title} · {_ep}"
         _retry_n = int(rec.get("retry_n") or 0)
         _retry_stop = bool(rec.get("retry_stop"))
+        _want_import = bool(rec.get("want_import", True))
         if stage == "resource":
             if rec.get("in_library"):
                 stage_text = "已转「资源」·已入库" if not _title_lost else "已入库（历史记录缺失）"
+            elif not _want_import:
+                # ★ 19.16.93：新种下载时按次关掉「整理入库」（AV 这类）→ 不是「放弃」，
+                #   是「本来就不入」，措辞不能把用户的选择说成失败。
+                stage_text = "已转「资源」·按选择未入库"
             elif _retry_stop:
                 stage_text = "已转「资源」·未入库（已放弃）"
             elif _retry_n:
@@ -2154,6 +2323,7 @@ class OnDemandMixin:
         return {
             "hash": str(rec.get("hash") or ""),
             "module": "ondemand",
+            "kind": str(rec.get("kind") or "ondemand"),
             "stage": "resource" if stage == "resource" else "gone",
             "stage_text": stage_text,
             "title": _title,
@@ -2173,6 +2343,7 @@ class OnDemandMixin:
             "hit_and_run": bool(rec.get("hit_and_run")),
             "in_qb": False,
             "in_library": bool(rec.get("in_library")),
+            "want_import": _want_import,
             "import_msg": str(rec.get("import_msg") or ""),
             "retry_n": _retry_n,
             "retry_at": fmt_iso_ts(rec.get("retry_at")),
@@ -2184,14 +2355,20 @@ class OnDemandMixin:
             "_ts": float(rec.get("added_at") or 0.0),
         }
 
-    def _ondemand_items(self, limit: int = 50) -> Dict[str, Any]:
-        """点播干净清单：**单列表** items[]（进行中+历史**同构**）+ totals。
+    def _media_task_items(self, kind: str = "ondemand", limit: int = 50) -> Dict[str, Any]:
+        """媒体线任务清单：**单列表** items[]（进行中 + 历史**同构**）+ totals。
 
         真值源（只读）：
           - 进行中 = ondemand_pending（mf_seed.pending）× qB 快照（进度/状态/速度）；
-          - 历史 = **点播历史落盘记录**（ondemand_history 槽；点播时写、结算/撤单时更新）
+          - 历史 = **历史落盘记录**（ondemand_history 槽；加种时写、结算/撤单时更新）
             —— 17.1.0 起不再动态拼 journal + 现况回查。
+
+        ★ 19.16.93：点播与「站点新种」**共用这一套形状**，按 ``kind`` 分台：
+        ``ondemand``（默认，老记录没有该字段也算它）与 ``rss`` 互不串台。
+        上一版（19.16.92）新种只活在 pending 里 —— 下完一摘就查不到了，
+        主人「下载了一个看不到下载任务状态」，故把历史也给它一份。
         """
+        want = str(kind or "ondemand").strip().lower() or "ondemand"
         try:
             cap = max(1, min(int(limit or 50), 200))
         except (TypeError, ValueError):
@@ -2202,29 +2379,37 @@ class OnDemandMixin:
         rows: List[Dict[str, Any]] = []
         seen: Set[str] = set()
         for h, info in pend.items():
+            if str((info or {}).get("kind") or "ondemand").strip().lower() != want:
+                continue
             seen.add(h)
             rows.append(self._ondemand_inflight_row(h, info, snap.get(h), self._ondemand_seed_rec(h)))
         for rec in self._ondemand_history_read():
             h = str(rec.get("hash") or "").lower()
             if not h or h in seen:
                 continue
+            if str(rec.get("kind") or "ondemand").strip().lower() != want:
+                continue
             if str(rec.get("stage") or "") == "removed":
-                continue   # 本线撤单过 → 点播窗口不展示
+                continue   # 本线撤单过 → 该窗口不展示
             seen.add(h)
             rows.append(self._ondemand_hist_row(rec))
         rows.sort(key=lambda x: float(x.get("_ts") or 0.0), reverse=True)
         rows = rows[:cap]
         for x in rows:                      # 内部排序键不出清单
             x.pop("_ts", None)
-        totals = media_totals(rows)
-        return {"items": rows, "totals": totals}
+        return {"items": rows, "totals": media_totals(rows)}
+
+    def _ondemand_items(self, limit: int = 50) -> Dict[str, Any]:
+        """点播干净清单（``GET /ondemand/items``）—— 只含点播，新种在 ``/rss/tasks``。"""
+        return self._media_task_items("ondemand", limit=limit)
 
     # ------------------------------------------------------------ 操作（行内：暂停/继续/移除）
 
     _OD_ACTS = ("pause", "resume", "remove")
 
-    def _ondemand_act(self, hash: str = "", action: str = "") -> Dict[str, Any]:
-        """点播「进行中」的行内操作：``pause`` / ``resume`` / ``remove``（只读清单之外的唯一写口）。
+    def _ondemand_act(self, hash: str = "", action: str = "",
+                      kind: str = "ondemand") -> Dict[str, Any]:
+        """在途行内操作：``pause`` / ``resume`` / ``remove``（只读清单之外的唯一写口）。
 
         ★ 15.9.0 回执统一：**恒**返回 ``{ok, hash, action, message, blocked}``（5 键齐全）。
         ``remove`` **走唯一删除闸门**（``DownloaderAdapter.delete_torrents``）：欠 H&R /
@@ -2235,18 +2420,26 @@ class OnDemandMixin:
         ★ 19.10.11：写口搬到 ``tags.media_act``（与音乐**共用同一个删除闸门**），
         本方法只剩点播特有的两件事：**归属**（在 pending 槽里）与
         **移除后收尾**（撤 pending 槽 + 历史标 ``removed`` —— 否则撤单过的种会复活）。
+
+        ★ 19.16.93：``kind="rss"`` = 「站点新种」任务页的行内操作，同一套闸门与收尾；
+        差异只在归属校验要**认 kind**（否则在点播页按 hash 顺手也能操作新种）。
         """
+        _kind = str(kind or "ondemand").strip().lower() or "ondemand"
+
         def _belong(h: str) -> Optional[str]:
-            if h not in self._ondemand_all():
-                return "该种不在点播进行中（可能已完成/已移除）"
+            _info = self._ondemand_all().get(h)
+            if _info is None:
+                return "该种不在进行中（可能已完成/已移除）"
+            if str((_info or {}).get("kind") or "ondemand").strip().lower() != _kind:
+                return "该种不在这条线上（换个页面操作）"
             return None
 
         def _removed(h: str) -> None:
             self._ondemand_unmark(h)
-            # 17.1.0：撤单 → 历史记录标 removed（点播窗口不再展示）
+            # 17.1.0：撤单 → 历史记录标 removed（该条清单不再展示）
             self._ondemand_history_update(h, stage="removed", removed_at=time.time())
 
-        return media_act(self, hash, action, kind="ondemand",
+        return media_act(self, hash, action, kind=_kind,
                          acts=self._OD_ACTS, belong=_belong, removed=_removed)
 
     # ------------------------------------------------------------ API

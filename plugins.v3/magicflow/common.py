@@ -5,7 +5,7 @@
 任何模块都可以安全 `from ..common import ...`，不会产生循环导入。
 """
 
-__version__ = "19.16.67"
+__version__ = "19.17.26"
 
 import bisect
 import hashlib
@@ -35,6 +35,7 @@ from .dutyreg import (  # noqa: F401
     ID_KEEP,
     ID_MUSIC,
     ID_ONDEMAND,
+    ID_RSS,
     ID_SILENT_HOST,
     duty_name as _duty_name,
 )
@@ -301,6 +302,25 @@ RESEED_CLOUD_KEY = "reseed_cloud"
 RESEED_PASSKEY_KEY = "reseed_passkeys"
 RSS_PASSKEY_KEY = "rss_passkeys"  # RSS 订阅 passkey（按 site_id）
 CREDS_KEY = "site_creds"
+# ★ 19.16.71：订阅链接续期（签名 token 型站点会过期，如高清杜比 exp=180 天）
+#   为什么不是「每天查一次」：到期间隔以**天**计，且每次动作 = 1 次 POST + 1 次校验，
+#   对站点是实打实的请求。12h 醒一次只是读本地凭据算日期，一年真正动手 2 次。
+RSS_RENEW_STATE_KEY = "rss_renew_state"   # {"checked_at": ts, "sites": {"19": {...}}}
+RSS_RENEW_TICK_MINUTES = 720              # 体检节拍(分钟)：醒来看一眼，未临期就只更新日期
+RSS_RENEW_MIN_DAYS = 30                   # 剩余天数低于此值才真续（180 天有效期 → 一年两次）
+RSS_RENEW_EXP_DAYS = 180                  # 生成新链接时请求的最长有效期（站点上限）
+RSS_RENEW_BOOT_DELAY_SEC = 90.0            # 插件加载后补跑延迟(秒)：首轮=注册+一个周期，靠它兜
+# ★ 19.16.89：馒头官方 RSS 没有「期限」参数，站点也不公布有效期，只能靠自己轮换。
+#   签发入口是 API `POST /rss/genlink`（x-api-key，无需 Cookie），**参数一变签名就失效**，
+#   所以必须在签发时就把 pageSize / tkeys 一起报上去。
+RSS_MTEAM_ROTATE_DAYS = 30                 # 每 30 天换签一次（实际在剩 15 天时动作）
+RSS_MTEAM_PAGE_SIZE = 50                   # 一次签发 50 条（默认 25，界面上限 50）
+RSS_MTEAM_TKEYS = ("ttitle", "tsmalldescr", "tsize")  # 中文副标题三项，缺一条中文就没了
+
+# 19.16.75「站点新种」中文片名：发布名 → 中文名（走识别链，后台逐条补，持久缓存）
+RSS_CN_TITLE_KEY = "rss_cn_titles"        # {"<发布名>": {"cn": ..., "tried": ts}}
+RSS_CN_BATCH = 8                           # 一轮最多识别几条（单条 1~3s，多了拖慢后台）
+RSS_CN_RETRY_SEC = 86400                   # 认不出的隔一天再试，别每次开弹窗都烧 TMDB 配额
 IYUU_SITES_CACHE_KEY = "iyuu_sites_cache"  # IYUU 站点表本地缓存（104 站模板）  # 统一凭据：passkey / apikey / rss_url
 
 # ---------------------------------------------------------------- 缓存/日志 TTL
@@ -331,6 +351,9 @@ MISSING_SCAN_INTERVAL_MINUTES = 30           # ★ 19.12.75：空壳巡检常驻
 CLAIM_SITE_TTL = 600                        # ★ 19.7.1：站点认领页缓存（秒）
 CLAIM_STATE_TTL = 180                        # ★ 19.7.22：/claim 结果缓存新鲜期（秒）
 CLAIM_STATE_STALE = 3600                     # ★ 19.7.22：陈旧窗口（秒，窗口内直接返回并后台刷新）
+CLAIM_PREWARM_TICK_MINUTES = 10              # ★ 19.17.7：认领缓存预热 worker 节拍（分钟）
+CLAIM_PREWARM_AGE = 2400                     # ★ 19.17.7：缓存超过 40min 就提前重建（STALE=60min）
+CLAIM_PREWARM_BOOT_DELAY_SEC = 120           # ★ 19.17.7：加载后补跑延迟（秒，避开启动高峰）
 SILENT_HOST_INTERVAL_MINUTES = 60  # ⭐「静默托管」常驻 worker 周期(分钟，低频)
 HR_HOST_INTERVAL_MINUTES = 15  # ⭐ 14.0.0：H&R 保种宿主 worker 周期（60→15min，Master 03:17）
 SITE_LIFECYCLE_INTERVAL_MINUTES = 30  # ⭐ 17.5.0：站点生命周期标记 worker 周期（分钟，低频幂等）
@@ -344,6 +367,10 @@ ONDEMAND_TASK_NAME = _duty_name(ID_ONDEMAND)  # 伪任务展示名（写账本 t
 MUSIC_TASK_ID = ID_MUSIC  # ⭐ 19.9.0「音乐在途」伪任务 id（音乐加种即挂、下完/入库摘）。
 #   目的同点播：账本 state=音乐 ≠ 静默 → 音乐下载中不靠「progress<1 例外」也天然免疫暂停闸/清理闸。
 MUSIC_TASK_NAME = _duty_name(ID_MUSIC)  # 伪任务展示名（写账本 task / _task_id 反查用）
+RSS_TASK_ID = ID_RSS  # ⭐ 19.16.92「站点新种」伪任务 id（新种点下载即挂、转资源/入库后摘）。
+#   目的同点播：账本 state=新种 ≠ 静默 → 下载中/未理完不被静默池暂停闸与清理闸误伤，
+#   同时在站的 H&R 欠债由 __hr_host__ 照常从这里提人（95 > 70）。
+RSS_TASK_NAME = _duty_name(ID_RSS)  # 伪任务展示名（写账本 task / _task_id 反查用）
 KEEP_TASK_ID = ID_KEEP  # ⭐ 19.9.1「手动保种」伪任务 id（人工点名的种挂这里）。
 #   与 __hr_host__ 的区别：那个由「欠 H&R」驱动、结清/规则不欠就自动释放；这个只由接口写入、
 #   只能由 `action=unhold` 解除 —— 高价值/待做种的种用它长期做种（不会被 hr_host 收回）。
@@ -1383,3 +1410,17 @@ def _ver_project(obj: Any, drop: "frozenset[str]") -> Any:
         return [_ver_project(v, drop) for v in obj]
     return obj
 
+
+# ★ 19.16.95：「9kg」带图新种（馒头成人区）。**独立板块**，不是第二个点播：
+#   数据源是馒头官方订阅（API 签发），链接里带 `categories=` 筛选；XML 描述直接带封面图。
+#   链接由插件自存（不写 MP 站点 rss 列），到期前带分类**重签**，不靠手工粘贴。
+RSS9KG_KEY = "rss_9kg"                     # {"cats","links":{"0":{url,minted_at},"410":{…}},"names","site_id","page_size","at"}
+RSS9KG_DEFAULT_CATS = "432,431,429,410,436"  # 馒头 9kg 常用分类（界面上可改）
+RSS9KG_PAGE_SIZE = 100                      # 一次签发/抓取多少条：**每个分类各自一页 100 条**
+RSS9KG_TTL = 300.0                          # 新鲜窗口（秒）：超过就算旧，但旧数据仍先给
+RSS9KG_STALE_TTL = 30 * 60.0                # ★ 19.17.18 可复用窗口：过期数据留 30 分钟，
+                                            #   先返回再后台重抓，打开/刷新都不用等站点
+RSS9KG_COVER_TTL = 7 * 86400.0              # 封面磁盘缓存：同一张图只抓一次
+RSS9KG_COVER_MAX_BYTES = 8 * 1024 * 1024    # 单张上限，超了按「不是封面」丢弃
+RSS9KG_MINT_AHEAD_DAYS = 5                  # 剩 5 天就重签（和普通订阅的 15 天分开：
+                                            #   9kg 只有这一个链接在用，早签早安心）

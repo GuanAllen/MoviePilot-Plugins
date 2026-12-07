@@ -98,6 +98,7 @@ from ..common import (
     RESEED_DAILY_PER_SITE,
     RESEED_INTERVAL_MINUTES,
     RESEED_MIN_SIZE_GB,
+    RSS_RENEW_TICK_MINUTES,
     RULES_BOOT_DELAY_SEC,
     RULES_INTERVAL_MINUTES,
     RULES_TICK_MINUTES,
@@ -109,6 +110,7 @@ from ..common import (
     SIGNIN_TICK_MINUTES,
     HR_HOST_INTERVAL_MINUTES,
     CLAIM_HOST_INTERVAL_MINUTES,
+    CLAIM_PREWARM_TICK_MINUTES,
     SILENT_HOST_INTERVAL_MINUTES,
     SITE_LIFECYCLE_INTERVAL_MINUTES,
     SILENT_HR_SPLIT_ENABLED,
@@ -168,6 +170,8 @@ class CoreMixin:
         self._agent_mcp_scope = _scope if _scope in ("core", "all") else "core"
         self._debug_log = bool(raw_config.get("debug_log", False))
         self._compact_mode = bool(raw_config.get("compact_mode", False))
+        # ★ 19.16.95：「9kg」带图新种板块总开关（设置页可关；关掉=不抓不续期）
+        self._rss9kg_enabled = bool(raw_config.get("rss9kg_enabled", True))
         # 顶栏功能磁贴显隐（纯界面层）：存「隐藏」白名单，空 = 全部显示
         self._hidden_tiles = [
             str(x).strip() for x in (raw_config.get("hidden_tiles") or []) if str(x or "").strip()
@@ -1082,6 +1086,27 @@ class CoreMixin:
         #   于是「补特征码」停摆 → 音乐种没有 fp → 永远「已下完，待转资源」。
         #   ``tags_watch`` 自己按持久化时间戳判定「够不够一个周期」，重复调用幂等。
         self._tags_bootstrap_async()
+        # ★ 19.16.71：签名 token 型 RSS 订阅链接有有效期（高清杜比 exp 最长 180 天），
+        #   到期后站点只回一句纯文本 ⇒ 低频体检 + 临期自动续期。
+        #   12h 醒一次只读本地凭据算日期，未临期**一个请求都不发**；真正动手一年约 2 次。
+        #   getattr 兜底：mixin 未装配（半更新）时不要让 init 直接炸。
+        _rss_renew = getattr(self, "rss_renew_watch", None)
+        if callable(_rss_renew):
+            services.append(
+                {
+                    "id": "RssRenew",
+                    "name": "RSS 订阅续期",
+                    "trigger": "interval",
+                    "func": _rss_renew,
+                    "kwargs": {
+                        "minutes": RSS_RENEW_TICK_MINUTES,
+                        "jitter": self._jitter_seconds(RSS_RENEW_TICK_MINUTES),
+                    },
+                }
+            )
+            _rss_boot = getattr(self, "rss_renew_bootstrap_async", None)
+            if callable(_rss_boot):
+                _rss_boot()
         # ★ 19.16.56：YemaPT 站内目录索引（IYUU 云端索引里没有它）。同样靠「加载后补跑 +
         #   持久化水位」推进，重载幂等；建完后线程收工，增量交给每轮辅种那两页。
         #   getattr 兜底：mix-in 未装配（半更新）时不要让 init 直接炸。
@@ -1147,6 +1172,24 @@ class CoreMixin:
                 },
             }
         )
+        # ★ 19.17.7：认领整页缓存保活（默认口径）——冷启动 40~75s 挡在用户点开之前。
+        #   10min 醒一次，只在缓存缺失/超过 40min 时重建；加载后补跑一次，避免热重载把
+        #   周期归零导致「预热从来没跑过」（与 rules/tags 同一个坑）。
+        services.append(
+            {
+                "id": "ClaimPrewarm",
+                "name": "认领缓存预热",
+                "trigger": "interval",
+                "func": self.claim_prewarm_watch,
+                "kwargs": {
+                    "minutes": CLAIM_PREWARM_TICK_MINUTES,
+                    "jitter": self._jitter_seconds(CLAIM_PREWARM_TICK_MINUTES),
+                },
+            }
+        )
+        _cpb = getattr(self, "claim_prewarm_bootstrap_async", None)
+        if callable(_cpb):
+            _cpb()
         # ★ 19.12.75：空壳巡检常驻 worker —— 文件被外部删掉时 qB **不会**主动复查
         #   （暂停种状态照旧 pausedUP），只靠 Brush/Silent 轮次的话，任务一停就没人跑。
         #   独立成 worker（默认 30min）：磁盘 stat 兜底认壳 → 只删种、不删文件。
@@ -1280,6 +1323,7 @@ class CoreMixin:
             "notify_quiet": str(getattr(self, "_notify_quiet", "") or ""),
             "debug_log": bool(getattr(self, "_debug_log", False)),
             "compact_mode": bool(getattr(self, "_compact_mode", False)),
+            "rss9kg_enabled": bool(getattr(self, "_rss9kg_enabled", True)),
             "hidden_tiles": list(getattr(self, "_hidden_tiles", None) or []),
             "journal_keep": int(getattr(self, "_journal_keep", 200) or 0),
             "request_interval": float(getattr(self, "_request_interval", 0) or 0),
@@ -1905,13 +1949,29 @@ class CoreMixin:
         """
         return envops.get_site(self, site_id)
 
-    def _list_sites(self) -> List[Dict[str, Any]]:
-        """列出可选站点（SitesHelper 优先，空表/异常回落 MP 站点登记表 SiteOper）。
+    def _list_sites_all(self) -> List[Dict[str, Any]]:
+        """列出**全量**站点（含已软下线站；SitesHelper 优先，空表/异常回落 SiteOper）。
 
-        实现在 ``envops.list_sites``（19.10.21 下沉）：认证失效的回落策略与告警去重
-        （``_site_fallback_note``）都在那里，本方法只转发 ``self``。
+        只给确实需要看到死站的场合用：「站点下线」页、站庆看板、以及按站名/域名反查
+        的解析器（静默池 H&R 站名映射、任务标签站名、H&R 域名→id 表）。业务功能一律
+        走 ``_list_sites()``。
         """
         return envops.list_sites(self)
+
+    def _list_sites(self) -> List[Dict[str, Any]]:
+        """列出**可用**站点：已软下线的站不参与任何业务功能。
+
+        19.17.26：站点下线后，点播/音乐/新种/认领/保种/站点报表/签到/凭据/运维/趋势
+        等一律看不到它（数据仍留在 MP 与配置里，恢复即回）。要全量用
+        ``_list_sites_all()``。过滤实现在 ``SiteOfflineMixin._filter_offline_rows``
+        （一次读 KV，不逐行读）。
+        """
+        rows = self._list_sites_all()
+        fn = getattr(self, "_filter_offline_rows", None)
+        try:
+            return fn(rows) if callable(fn) else rows
+        except Exception:  # noqa: BLE001
+            return rows
 
     def _list_downloaders(self) -> List[Dict[str, Any]]:
         """列出可选下载器（实现在 ``envops.list_downloaders``）。"""

@@ -41,6 +41,7 @@ __all__ = [
     "STATE_ONDEMAND",
     "STATE_MUSIC",
     "STATE_CLAIM",
+    "STATE_RSS",
     "DUTY_STATES",
     "SUB_NEW",
     "SUB_RESOURCE",
@@ -99,20 +100,24 @@ STATE_CLAIM = "认领"  # ★ 19.10.11：站点认领职务（归 __claim__ 宿�
 STATE_MUSIC = "音乐"  # ★ 19.9.0：音乐在途职务（归 __music__ 伪任务；加种即挂、下完/入库摘）。
 #   作用同点播：账本 state=音乐 ≠ 静默 → 免疫静默池的暂停闸与清理闸（不再靠「progress<1 例外」打补丁）。
 #   作用：账本 state≠静默 → 免疫静默池的暂停闸与清理闸（未下完不再被当「静默半成品」删）。不可手动设。
+STATE_RSS = "新种"  # ★ 19.16.92：「站点新种」在途职务（归 __rss__ 伪任务；加种即挂、转资源/入库后摘）。
+#   为什么单开一个职务而不是塞进点播：站点新种是「顺手下的」，与「我要看这部片」是两笔账 ——
+#   点播清单只该有用户点过的片，新种要能单独统计（站点报表「新种」桶）与单独筛。
+#   语义与点播完全一致：在途期间账本 state≠静默 → 免疫静默池暂停闸/清理闸；理完归静默。
 
 SUB_NEW = "新"
 SUB_RESOURCE = "资源"
 SUB_PLAIN = "普通"
 
 STATES = (STATE_BRUSH, STATE_BONUS, STATE_SILENT, STATE_RECOMMEND, STATE_HR,
-          STATE_KEEP, STATE_ONDEMAND, STATE_MUSIC, STATE_CLAIM)
+          STATE_KEEP, STATE_ONDEMAND, STATE_MUSIC, STATE_CLAIM, STATE_RSS)
 # 职务轴（上班贴 / 下班摘）：辅种不单列职务 —— 它只给**身份**，之后由该站任务照常让它上班。
 # 保种（__keep__）与 H&R（__hr_host__）是**两个**职务，都不可手动设（set_tag_state 不含它们）：
 #   保种 = 人工点名长期做种，只由 action=hold/unhold 进出；
 #   H&R  = 欠债派生，结清/规则不欠即释放。
 # 点播（__ondemand__ 的在途职务）：只为了把「下没下完」的种**划出静默池**，同样不可手动设。
 DUTY_STATES = (STATE_BRUSH, STATE_BONUS, STATE_HR, STATE_KEEP, STATE_ONDEMAND, STATE_MUSIC,
-               STATE_CLAIM)
+               STATE_CLAIM, STATE_RSS)
 SUBS = (SUB_NEW, SUB_RESOURCE, SUB_PLAIN)
 
 # 只有「静默」有子类
@@ -266,6 +271,9 @@ def set_site_names(names: Any) -> None:
 # ---------------------------------------------------------------------------
 MUSIC_CATEGORY = "音乐"
 ONDEMAND_CATEGORY = "点播"
+# ★ 19.16.92：站点新种的 qB 分类。与「点播」分开——qB 里一眼能看出这批是顺手下的，
+#   也方便用户按分类做自己的筛选（插件侧仍以标签为真值，分类只是给人看的）。
+RSS_CATEGORY = "新种"
 
 # 候选缓存有效期（秒）。★ 19.10.11：音乐与点播共用的**同一个**候选有效期 ——
 # 人和 AI 是同一个挑选入口（对话框选种下单），候选过期时间本就不该有两套口径。
@@ -541,6 +549,14 @@ MEDIA_KINDS: Dict[str, Dict[str, str]] = {
         "label": "点播",
         "hist_prefix": "点播",
         "category": ONDEMAND_CATEGORY,
+    },
+    # ★ 19.16.92：站点新种 —— 与点播同一条「加种 → 挂职务 → 转资源 → 入库」流水线，
+    #   区别只在归哪个伪任务、写不写点播历史（新种不入点播清单，见 `_ondemand_settle`）。
+    "rss": {
+        "state": STATE_RSS,
+        "label": "新种",
+        "hist_prefix": "新种",
+        "category": RSS_CATEGORY,
     },
 }
 

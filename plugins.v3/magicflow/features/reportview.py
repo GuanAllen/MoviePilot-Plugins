@@ -48,6 +48,7 @@ from ..tags import (
     STATE_CLAIM,
     STATE_HR,
     STATE_KEEP,
+    STATE_RSS,
     STATE_SILENT,
     STATES,
     SUB_NEW,
@@ -73,6 +74,7 @@ from .sitereport import (
     BUCKET_EXTERNAL,
     BUCKET_HR,
     BUCKET_RESCUE,
+    BUCKET_RSS,
     BUCKET_SILENT,
     MAX_ITEMS,
     ORIGIN_NONE,
@@ -324,6 +326,9 @@ def _bucket_from_ledger(lb_state: str, is_hr: bool, tags: List[str]) -> str:
     #   ``_site_report_bucket``（标签路径）早就有这条，两处必须同口径。
     if lb_state == STATE_CLAIM:
         return BUCKET_CLAIM
+    # ★ 19.16.92：新种在途（__rss__）自成一桶，与标签路径 ``_site_report_bucket`` 同口径。
+    if lb_state == STATE_RSS:
+        return BUCKET_RSS
     if EXTERNAL_TAG in tags:
         return BUCKET_EXTERNAL
     return BUCKET_SILENT

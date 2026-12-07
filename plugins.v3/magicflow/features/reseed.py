@@ -381,7 +381,12 @@ class ReSeedMixin:
                 out = list(self._list_sites() or [])
             except Exception:  # noqa: BLE001
                 out = []
-        return out
+        # 19.17.26：已下线站不再参与辅种/直连搜索候选（SiteOper 直读也要过这道闸）
+        fn = getattr(self, '_filter_offline_rows', None)
+        try:
+            return fn(out) if callable(fn) else out
+        except Exception:  # noqa: BLE001
+            return out
 
     def _reseed_search_options(self) -> List[Dict[str, Any]]:
         """「哪些站能被直连搜索」—— 供设置面下拉，**不看** ``search_sites`` 白名单。

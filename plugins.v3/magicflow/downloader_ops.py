@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from urllib.parse import quote
 
+from .common import mask_url_secrets
 from .fingerprint import Entry, entries_fingerprint, info_hash
 from .qbsync import QB_SYNC_INCREMENTAL, get_qb_sync_store
 
@@ -284,6 +285,69 @@ def _looks_like_torrent(data: Any) -> bool:
     if raw.lstrip()[:1] != b"d":
         return False
     return b"4:info" in raw[:65536]
+
+
+def _fetch_torrent_direct(url: str, *, cookie: Optional[str] = None,
+                          user_agent: Optional[str] = None,
+                          proxies: Any = None, referer: Optional[str] = None) -> Optional[bytes]:
+    """★ 19.17.0：用**插件自己的出口**直取 .torrent 字节（走系统代理 + 自动跟 301/302）。
+
+    为什么要插在宿主 SDK 之前：``TorrentHelper().download_torrent(proxy=False)`` 是
+    **不走代理的直连**。馒头这类境外链路上，一颗 120KB 的种子直连要 20 秒以上
+    （2026-12-02 实测 21s，导致前端请求超时 → 弹「网络连接失败」），
+    而同一签名直链走插件出口只要 1.2~2.7s。
+
+    只在**拿到真 bencode**（``_looks_like_torrent``）时返回；拿不到就回 ``None``，
+    调用方原路回落 TorrentHelper —— 所以对「首次下载提示页」这类站点行为不变。
+    """
+    if not url or not str(url).lower().startswith(("http://", "https://")):
+        return None
+    try:
+        from app.sdk.network import RequestUtils  # noqa: WPS433
+
+        # ★ 参数照抄 collect 的网页抓取（不传 proxies）：显式传 proxies=None 与「不传」
+        #   在宿主 SDK 里语义不同，前者会绕过默认代理配置。
+        _req = RequestUtils(cookies=cookie or None, ua=user_agent or None,
+                            timeout=60, referer=referer or None)
+        _u = str(url)
+        for hop in range(4):
+            resp = _req.get_res(url=_u)
+            if resp is None:
+                logger.warning(f"直取种子无响应 {mask_url_secrets(_u)}")
+                return None
+            _code = getattr(resp, "status_code", None)
+            try:
+                _b = getattr(resp, "content", None)
+                _loc = (getattr(resp, "headers", None) or {}).get("Location")
+            finally:
+                try:
+                    resp.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if isinstance(_b, (bytes, bytearray)) and _b and _looks_like_torrent(bytes(_b)):
+                return bytes(_b)
+            if _code in (301, 302, 303, 307, 308) and _loc:
+                _u = str(_loc)
+                continue
+            # 站点回 200 但内容不是种子：**快速失败**，不再交给 TorrentHelper。
+            # 同一 URL、同一套 header，TorrentHelper 换的只是 HTTP 客户端，拿不到的东西
+            # 它也不会拿到；而它 `proxy=False` 直连要白等 20 秒（实测 1304002 这颗 23.7s 才失败）。
+            # 例外只有「首次下载提示页」—— 那类 URL 是 download.php，已在调用处排除。
+            _hint = _site_error_hint(_b) if isinstance(_b, (bytes, bytearray)) else ""
+            _peek = ""
+            if isinstance(_b, (bytes, bytearray)) and _b:
+                _peek = bytes(_b[:120]).decode("utf-8", "ignore").replace("\n", " ")
+            logger.warning(f"直取种子非种子内容 code={_code} hop={hop} {mask_url_secrets(_u)}"
+                           + (f" | {_peek}" if _peek else ""))
+            raise TorrentFetchGone(_hint or f"站点没有返回种子文件（HTTP {_code}，可能该种已禁止下载或需在站内确认）")
+        return None
+    except TorrentFetchGone:
+        # ★ 19.17.5：必须透传。否则会被下面的 ``except Exception`` 吞掉 → 返回 None
+        #   → 调用方又回落 TorrentHelper 直连白等 20 秒（19.17.4 就是这么没生效的）。
+        raise
+    except Exception as err:  # noqa: BLE001
+        logger.warning(f"直取种子异常 {mask_url_secrets(url)}: {err}")
+        return None
 
 
 # ---------------------------------------------------------------- 换票地址解析
@@ -1314,6 +1378,23 @@ class DownloaderAdapter:
         # 1) 全局自适应限速闸门（流控时自动降速）
         _dl_gate()
 
+        # 1.5) ★ 19.17.0：先用插件自己的出口直取（走系统代理），拿到真 bencode 才算数。
+        #   实测馒头 9kg：TorrentHelper(proxy=False) 直连 21s vs 插件出口 1.2~2.7s。
+        #   ``download.php`` 类（NexusPHP）不插队 —— 那类站点有「首次下载提示页」还要花 PV，
+        #   TorrentHelper 的原流程更稳妥，不能让快路径白打一次请求。
+        if "download.php" not in str(url).lower():
+            try:
+                _fast = _fetch_torrent_direct(url, cookie=cookie, user_agent=user_agent,
+                                              proxies=proxies, referer=referer)
+            except TorrentFetchGone:
+                raise
+            if _fast:
+                _dl_note_success()
+                _torrent_cache_put(url, _fast)
+                if _raw_url != url:
+                    _torrent_cache_put(_raw_url, _fast)
+                return _fast
+
         # 1) 宿主 SDK 的种子下载（与本体一致，处理 301 链 + 首次下载页）
         try:
             from app.application.torrent.download import TorrentHelper  # noqa: WPS433
@@ -1336,10 +1417,10 @@ class DownloaderAdapter:
                         # 不是流控（旧代码把它记成流控，日志里 15 次「馒头流控」多半是这类）。
                         _hint = _site_error_hint(_bytes)
                         if _hint:
-                            logger.warning(f"站点返回错误体（目标种子可能已不存在）{url}: {_hint}")
+                            logger.warning(f"站点返回错误体（目标种子可能已不存在）{mask_url_secrets(url)}: {_hint}")
                             raise TorrentFetchGone(_hint)
                         # 拿到 200 但不是有效种子（多半是站点流控/登录提示页）
-                        logger.warning(f"TorrentHelper 返回内容非有效种子（疑似流控）{url}")
+                        logger.warning(f"TorrentHelper 返回内容非有效种子（疑似流控）{mask_url_secrets(url)}")
                         _dl_note_flow_control()
                         raise TorrentFetchFlowControl("返回内容非有效种子（疑似站点流控/登录页）")
                     _dl_note_success()
@@ -1348,7 +1429,7 @@ class DownloaderAdapter:
                         _torrent_cache_put(_raw_url, _bytes)
                     return _bytes
                 if err:
-                    logger.warning(f"TorrentHelper 下载种子未成功 {url}: {err}")
+                    logger.warning(f"TorrentHelper 下载种子未成功 {mask_url_secrets(url)}: {err}")
                     if _is_flow_control(err):
                         # 站点流控：回落路径打的是同一站点，重试只会加剧限流，
                         # 记一笔流控（抬高全局间隔）后直接抛出，交由调用方本轮跳过。

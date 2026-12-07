@@ -37,6 +37,7 @@ from ..tags import (
     STATE_CLAIM,
     STATE_HR,
     STATE_KEEP,
+    STATE_RSS,
     SUB_NEW,
     SUB_RESOURCE,
     SUB_PLAIN,
@@ -57,12 +58,13 @@ BUCKET_BRUSH = "刷流"
 BUCKET_BONUS = "魔力"
 BUCKET_HR = "保种"          # 欠 H&R 挂补（__hr_host__ 保种 ∪ 仍欠债）
 BUCKET_CLAIM = "认领"       # ★ 19.10.11：站点认领承诺（__claim__ 职务）—— 名单驱动的做种
+BUCKET_RSS = "新种"         # ★ 19.16.92：站点新种在途（__rss__ 职务）—— 下完转资源/入库后退桶
 BUCKET_SILENT = "静默"      # 无职务（身份轴：新 / 资源 / 普通 三子桶）
 BUCKET_RESCUE = "补源"      # 死种补源副本（``魔流-补源``）
 BUCKET_EXTERNAL = "外部"    # 插件外来源、已纳管（``魔流-外部``）
 
 _BUCKET_ORDER = (BUCKET_RESCUE, BUCKET_HR, BUCKET_BRUSH, BUCKET_BONUS, BUCKET_CLAIM,
-                 BUCKET_EXTERNAL, BUCKET_SILENT)
+                 BUCKET_RSS, BUCKET_EXTERNAL, BUCKET_SILENT)
 
 # 静默三子桶（身份轴，仅静默桶使用）
 SILENT_SUBS = (SUB_NEW, SUB_RESOURCE, SUB_PLAIN)
@@ -241,6 +243,10 @@ class SiteReportMixin:
         #   （认领 = 承诺做种，不是静默待清理；混进静默会让资产/流量分布看歪）。
         if duty == STATE_CLAIM:
             return BUCKET_CLAIM
+        # ★ 19.16.92：新种在途自成一桶 —— 掉进「静默」会被当成待清理的冻结种，
+        #   而它其实正在下载/正准备入库。
+        if duty == STATE_RSS:
+            return BUCKET_RSS
         if EXTERNAL_TAG in _tags:
             return BUCKET_EXTERNAL
         return BUCKET_SILENT

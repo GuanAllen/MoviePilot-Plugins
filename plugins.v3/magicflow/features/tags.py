@@ -47,6 +47,7 @@ from ..tags import (
     STATE_MUSIC,
     STATE_ONDEMAND,
     STATE_RECOMMEND,
+    STATE_RSS,
     SPECIAL_TAGS,
     STATE_SILENT,
     SUB_NEW,
@@ -732,8 +733,8 @@ class TagsMixin:
                 pass
             if str(rec.get("taken_by") or "") == MUSIC_TASK_ID:
                 continue
-            if str(rec.get("state") or "") in (STATE_BRUSH, STATE_BONUS,
-                                               STATE_HR, STATE_KEEP, STATE_ONDEMAND):
+            if str(rec.get("state") or "") in (STATE_BRUSH, STATE_BONUS, STATE_HR,
+                                               STATE_KEEP, STATE_ONDEMAND, STATE_RSS):
                 continue  # 在别的任务/职务上，不抢
             rep["candidates"] = int(rep["candidates"]) + 1
             if len(rep["samples"]) < 10:
@@ -1015,7 +1016,8 @@ class TagsMixin:
         """已知站点短名（用于解析 ``魔流-<站点>-<状态>`` 里带连字符的站点）。"""
         names: List[str] = []
         try:
-            for it in self._list_sites() or []:
+            # 19.17.26：含已下线站（它名下的任务/种子仍在，标签要能解析出站名）
+            for it in self._list_sites_all() or []:
                 nm = str((it or {}).get("name") or "").strip()
                 if nm and nm not in names:
                     names.append(nm)
@@ -1418,7 +1420,8 @@ class TagsMixin:
                 host = ""
         if host:
             try:
-                for it in self._list_sites() or []:
+                # 19.17.26：含已下线站（tracker 反查站名不能因为下线就认不出）
+                for it in self._list_sites_all() or []:
                     d = str((it or {}).get("domain") or "").lower().strip()
                     nm = str((it or {}).get("name") or "")
                     if d and nm and (d.split(":")[0] in host or host in d):
