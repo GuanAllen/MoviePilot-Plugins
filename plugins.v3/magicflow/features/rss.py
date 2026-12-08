@@ -966,6 +966,77 @@ class RssMixin:
         return self._rss_deliver(site, sid, title, got["data"], mode, save_path=save_path,
                                  want_import=want_import, item=item)
 
+    # ------------------------------------------------ 贴链接下载（19.17.28）
+    def _site_for_download_url(self, url: str) -> Optional[Any]:
+        """从下载直链反查「已添加的站点」，不认未知域名（堵住任意 URL 的 SSRF 口子）。
+
+        ★ 不能只比注册域：馒头 API 链是 ``api.m-team.io``，站点域是 ``kp.m-team.cc``，
+        注册域不同，但主体词 ``m-team`` 一样。取去通用前缀后的主体词比对，且只在
+        ``_list_sites()``（已剔下线站）里找。
+        """
+        try:
+            host = (urlparse(str(url or '')).hostname or '').strip().lower()
+        except Exception:  # noqa: BLE001
+            return None
+        if not host:
+            return None
+        generic = {'www', 'api', 'tracker', 'download', 'pt', 'com', 'net', 'org',
+                   'io', 'cc', 'cn', 'me', 'tv', 'xyz', 'club', 'top', 'site'}
+        def tokens(h: Any) -> set:
+            return {p for p in str(h or '').lower().replace('https://', '').replace('http://', '').split('.')
+                    if len(p) >= 3 and p not in generic}
+        ht = tokens(host)
+        if not ht:
+            return None
+        hits = []
+        for s in (self._list_sites() or []):
+            # ★ 19.17.28 实测：`_list_sites()` 返回的是 **dict**（不是站点对象），
+            #   用 getattr 取 domain 一律空串 → 永远认不出站。dict 取键，再换回对象。
+            dom = str(s.get('domain', '') if isinstance(s, dict) else getattr(s, 'domain', '')) if s else ''
+            if not (tokens(dom) & ht):
+                continue
+            sid_ = str((s.get('id') if isinstance(s, dict) else getattr(s, 'id', '')) or '')
+            obj = self._get_site(sid_) if sid_ else None
+            if obj is not None:
+                hits.append(obj)
+            elif not isinstance(s, dict):
+                hits.append(s)
+        for s in hits:  # 签名链多为 API 站，多站命中时优先
+            if self._rss_is_api(s):
+                return s
+        return hits[0] if hits else None
+
+    def download_rss_url(self, payload: Any = Body(default=None)) -> Response:
+        """贴一条种子下载直链 → 自动认站 → 走「新种下载」链（``__rss__`` 岗位）。
+
+        签名直链（如 ``api.m-team.io/api/rss/dlv2?sign=…&t=…&tid=…``）常已过期；只要
+        链接里能取出 tid，API 站一律现签新链，贴旧链接也能下。
+        """
+        body = payload if isinstance(payload, dict) else {}
+        url = str(body.get('url') or '').strip()
+        if not url.lower().startswith(('http://', 'https://')):
+            return Response(success=False, message='请先粘贴一条 http(s) 种子下载链接')
+        site = None
+        sid = str(body.get('site_id') or '').strip()
+        if sid:
+            site = self._get_site(sid)
+        if site is None:
+            site = self._site_for_download_url(url)
+        if site is None:
+            return Response(success=False,
+                            message='链接里的站点不在我的站点列表里；先在 MoviePilot 添加该站，或用「站点新种」页下载')
+        sid = str(getattr(site, 'id', '') or sid).strip()
+        tid = _rss_api_tid(url)
+        name = str(getattr(site, 'name', '') or sid)
+        title = str(body.get('title') or '').strip() or (f'{name} {tid}'.strip() if tid else f'{name} 链接种子')
+        return self.download_rss_item({
+            'site_id': sid, 'url': url, 'tid': tid, 'title': title,
+            'mode': 'push', 'save_path': self._rss_clean_dir(body.get('save_path')),
+            'want_import': True if body.get('want_import') is None else bool(body.get('want_import')),
+            'cn_title': str(body.get('cn_title') or '').strip(),
+            'enclosure': url,
+        })
+
     # ------------------------------------------------------------ 下载目录（19.16.90）
     def _rss_clean_dir(self, path: Any) -> str:
         """把「下载目录」收敛成一个合法绝对路径；不像路径的一律丢弃（返回空串）。

@@ -86,6 +86,7 @@ _ROUTES = (
     ("/claim/host", "claim_host_enforce", "GET,POST", "认领职务:名单内贴「认领」并做种/名单外还原(默认干跑;confirm=1 才写)"),
     ("/rss", "get_rss_state", "GET", "RSS:读取各站订阅条目(需先保存 passkey)"),
     ("/rss/download", "download_rss_item", "POST", "RSS:下载单条(默认推下载器;mode=file 回种子 base64;mode=link 回补了 passkey 的免登录直链;save_path 指定目录)"),
+    ("/rss/download-url", "download_rss_url", "POST", "★贴链接下载:粘贴种子直链→自动认站(签名过期按 tid 现签)→挂新种岗位下载"),
     ("/rss/dirs", "rss_dirs", "GET", "RSS:下载目录候选(默认模板/各任务/下载器全局/最近用过,只读)"),
     ("/rss/tasks", "rss_tasks", "GET", "RSS:新种下载任务清单(在途带进度/速度/ETA + 近期完成,只读)"),
     ("/rss/act", "rss_act", "POST", "RSS:新种任务行内操作(暂停 pause/继续 resume/移除 remove;走唯一删除闸门,欠 H&R 硬拦)"),
