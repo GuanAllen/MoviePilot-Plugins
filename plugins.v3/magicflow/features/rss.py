@@ -11,6 +11,7 @@
 import base64
 import hashlib
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -1007,15 +1008,50 @@ class RssMixin:
         return hits[0] if hits else None
 
     def download_rss_url(self, payload: Any = Body(default=None)) -> Response:
-        """贴一条种子下载直链 → 自动认站 → 走「新种下载」链（``__rss__`` 岗位）。
+        """贴一条或**多条**（换行/逗号/分号/空格分隔）种子直链 → 认站 → 挂新种岗位下载。
 
-        签名直链（如 ``api.m-team.io/api/rss/dlv2?sign=…&t=…&tid=…``）常已过期；只要
-        链接里能取出 tid，API 站一律现签新链，贴旧链接也能下。
+        逐条独立成败：一条坏链接不影响其它条，回报汇总 + 每条明细。一次最多 20 条，
+        防止误贴整页文本把下载器灌满。
         """
         body = payload if isinstance(payload, dict) else {}
-        url = str(body.get('url') or '').strip()
-        if not url.lower().startswith(('http://', 'https://')):
-            return Response(success=False, message='请先粘贴一条 http(s) 种子下载链接')
+        raw = str(body.get('url') or '').strip()
+        urls = [u for u in re.split(r'[\r\n,，;；\s]+', raw)
+                if str(u or '').lower().startswith(('http://', 'https://'))]
+        if not urls:
+            return Response(success=False, message='请先粘贴 http(s) 种子下载链接（一行一个）')
+        truncated = len(urls) > 20
+        if truncated:
+            urls = urls[:20]
+        results: List[Dict[str, Any]] = []
+        # ★ 19.17.31：多条并行（最多 4 路）——串行贴 5 条就会撞 nginx 30s 网关超时（502），
+        #   而每条现签+取字节本身只要几秒。按原顺序回显，逐条成败不受影响。
+        def one(u: str) -> Dict[str, Any]:
+            try:
+                r = self._download_one_rss_url(u, body)
+                return {'url': u, 'success': bool(r.success), 'message': str(r.message or '')}
+            except Exception as err:  # noqa: BLE001
+                return {'url': u, 'success': False, 'message': f'{type(err).__name__}: {err}'}
+        if len(urls) == 1:
+            results.append(one(urls[0]))
+        else:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futures = {pool.submit(one, u): u for u in urls}
+                for fut in as_completed(futures):
+                    results.append(fut.result())
+            order = {u: i for i, u in enumerate(urls)}
+            results.sort(key=lambda x: order.get(x.get('url'), 999))
+        ok = sum(1 for x in results if x['success'])
+        bad = len(results) - ok
+        first_bad = next((x['message'] for x in results if not x['success']), '')
+        msg = f'{len(results)} 条链接：成功 {ok} 条' + (f'，失败 {bad} 条（{first_bad}）' if bad else '')
+        if truncated:
+            msg += '；一次最多 20 条，其余已忽略'
+        return Response(success=bool(ok), message=msg, data={
+            'total': len(results), 'ok': ok, 'failed': bad, 'results': results})
+
+    def _download_one_rss_url(self, url: str, body: Dict[str, Any]) -> Response:
+        """单条链接的落链：签名直链（``api.m-team.io/api/rss/dlv2?…``）常已过期；
+        只要能取出 tid，API 站一律现签新链，贴旧链接也能下。"""
         site = None
         sid = str(body.get('site_id') or '').strip()
         if sid:
