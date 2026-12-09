@@ -1,7 +1,7 @@
 {
   "name": "moviepilot-magicflow-plugin",
   "private": true,
-  "version": "19.17.31",
+  "version": "19.17.32",
   "type": "module",
   "scripts": {
     "dev": "vite build --watch",
@@ -17,6 +17,7 @@
     "vite": "^5.4.11"
   },
   "history": {
+    "19.17.32": "RSS 凭据配置从功能中心搬进设置页：新增「站点数据 → 订阅凭据」tab（passkey 录入/清除/回写 MP），功能中心移除「订阅凭据」格；站点新种/9kg 的「配置 passkey」按钮改为直达设置页该 tab。",
     "19.17.31": "批量链接下载改并行处理（最多 4 路），避免一次贴多条撞网关 30s 超时（502），结果按原顺序回显。",
     "19.17.30": "链接下载支持批量：输入框一行一个链接（换行/逗号/分号分隔），逐条独立成败，汇总成功/失败明细，一次最多 20 条。",
     "19.17.29": "修「链接下载」前端调用：接口挂在 features 域且返回值需 unwrapResponse，消除 x.rssUrlDownload is not a function。",
