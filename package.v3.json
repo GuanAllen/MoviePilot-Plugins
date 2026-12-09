@@ -256,6 +256,7 @@
       "3.39.0": "类型级站点规则：新增「框架默认 + 按框架选解析器」——同类站一套读法（NexusPHP / Gazelle / UNIT3D / M-Team / 自研），探测按框架选页面与解析器；没有内置记录的站用框架兜底补一条（阈值一律留「未知」，交给既有「未知保守」逻辑，行为不变）；规则库每行可见「框架 / 来源层」。优先级不变：手填 > 探测 > 内置 > 框架默认。",
       "3.38.0": "采集层（B6，一次性落地）：新建唯一采集模块 collect.py —— 站点请求/解析/配额/缓存全归它，落地三条硬原则（一次抓全 / 一轮一抓 / 一个出口）。live_stats、signin、sitecap、fetcher、sites/formula_fetch、IYUU passkey、调试抓页全部改走它；PV 闸门内置在采集层（调用方不再各写一遍）；保活改“顺便”复用已抓的用户栏事实（index.php 每轮 2 次请求 → 1 次）；新增 /debug/collect 观测（谁在抓 / 抓什么 / 花几 PV / worker 注册原因）。",
       "3.37.7": "修复「站点监控」监控范围：X11——`enabled` 是 run_mode 的派生镜像（只有「运行中」为真），而服务注册与站点过滤还在用它，导致「做种中」的站完全不在监控内、`LiveWatch` 服务甚至不注册。改为看真源 `run_mode`：运行中+做种中都采样/告警；「清非免费下载种」这类动手操作仍只限「运行中」任务所在的站（做种中只告警不动手）。"
-    }
+    },
+    "plugin_readme": "https://github.com/GuanAllen/MoviePilot-Plugins/blob/main/plugins.v3/magicflow/README.md"
   }
 }
