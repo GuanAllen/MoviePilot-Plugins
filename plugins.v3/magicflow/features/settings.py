@@ -454,10 +454,6 @@ class SettingsMixin:
         }
         if getattr(self, "_cloud_engine", None) is not None:
             self._cloud_engine.set_cfg(dict(self._cloud_cfg))
-        # 顶栏功能磁贴显隐（纯界面层）：存「隐藏」白名单，空 = 全部显示
-        self._hidden_tiles = [
-            str(x).strip() for x in (getattr(payload, "hidden_tiles", None) or []) if str(x or "").strip()
-        ]
         # ★ 19.16.95：「9kg」板块开关。payload 里没有这个字段（旧前端）→ **保持原值**，
         #   不能用默认 True 覆盖 —— 那等于用户关掉之后，随便谁保存一次设置又被打开。
         _r9 = getattr(payload, "rss9kg_enabled", None)

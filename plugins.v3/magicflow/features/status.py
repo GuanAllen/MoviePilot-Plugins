@@ -684,7 +684,6 @@ class StatusMixin:
             "notify_quiet": str(getattr(self, "_notify_quiet", "") or ""),
             "debug_log": bool(getattr(self, "_debug_log", False)),
             "compact_mode": bool(getattr(self, "_compact_mode", False)),
-            "hidden_tiles": list(getattr(self, "_hidden_tiles", None) or []),
             "journal_keep": int(getattr(self, "_journal_keep", 200) or 0),
             "request_interval": float(getattr(self, "_request_interval", 0) or 0),
             "bonus_upload_limit_kbps": float(getattr(self, "_bonus_upload_limit_kbps", 200.0) or 0),

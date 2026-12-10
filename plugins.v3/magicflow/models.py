@@ -522,14 +522,6 @@ class MagicFlowSettingsPayload(BaseModel):
     cloud_remove_torrent: bool = Field(False, description="归档后同时删种(危险,会停种)")
     cloud_notify: bool = Field(True, description="归档完成/失败推送通知")
 
-    # ── 顶栏功能磁贴显隐（纯界面层，7.10.1）─────────────────────────────
-    #  只控制顶栏 / 手机「功能」里是否显示入口，不改任何功能逻辑。
-    #  存「隐藏」白名单：空 = 全部显示（向后兼容）。可关：recommend/exam/signin/
-    #  cloud/douban/crossseed/ondemand/ceiling/ops。
-    hidden_tiles: List[str] = Field(
-        default_factory=list, description="隐藏的顶栏功能磁贴 key 列表(空=全部显示)"
-    )
-
 class MagicFlowDownloaderPrefsPayload(BaseModel):
     """魔流「下载器全局参数」请求模型
 

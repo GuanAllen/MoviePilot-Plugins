@@ -172,10 +172,6 @@ class CoreMixin:
         self._compact_mode = bool(raw_config.get("compact_mode", False))
         # ★ 19.16.95：「9kg」带图新种板块总开关（设置页可关；关掉=不抓不续期）
         self._rss9kg_enabled = bool(raw_config.get("rss9kg_enabled", True))
-        # 顶栏功能磁贴显隐（纯界面层）：存「隐藏」白名单，空 = 全部显示
-        self._hidden_tiles = [
-            str(x).strip() for x in (raw_config.get("hidden_tiles") or []) if str(x or "").strip()
-        ]
         try:
             self._journal_keep = int(raw_config.get("journal_keep", 200) or 0)
         except (TypeError, ValueError):
@@ -1324,7 +1320,6 @@ class CoreMixin:
             "debug_log": bool(getattr(self, "_debug_log", False)),
             "compact_mode": bool(getattr(self, "_compact_mode", False)),
             "rss9kg_enabled": bool(getattr(self, "_rss9kg_enabled", True)),
-            "hidden_tiles": list(getattr(self, "_hidden_tiles", None) or []),
             "journal_keep": int(getattr(self, "_journal_keep", 200) or 0),
             "request_interval": float(getattr(self, "_request_interval", 0) or 0),
             "bonus_upload_limit_kbps": float(getattr(self, "_bonus_upload_limit_kbps", 200.0) or 0),
