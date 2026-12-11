@@ -285,8 +285,83 @@ class NotifyMixin:
             logger.warning(f"魔流已删站点检查失败（忽略）：{err}")
         return out
 
+    # 19.17.37：日报正文里「今日要处理」的各路数据 —— 逐项 try，单项失败不影响整份日报。
+    def _daily_todo_lines(self) -> List[str]:
+        """驾驶舱同款关键数字的**文本摘要**（只列要点，异常静默）。
+
+        数据源全部现成只读：H&R 账单 / 健康自检 / 订阅续期 / 任务分布 / 静默池。
+        每项单独包 try —— 任一路失败只是少一行，绝不拖垮日报本身。
+        """
+        out: List[str] = []
+
+        def _data(resp: Any) -> Dict[str, Any]:
+            d = getattr(resp, "data", None)
+            return d if isinstance(d, dict) else {}
+
+        def _num(v: Any) -> float:
+            try:
+                return float(v or 0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        # 1) H&R 欠账 / 风险 / 待定
+        try:
+            t = _data(self.get_hr_bills(site="", live=0)).get("totals") or {}
+            owed, risk, pending = int(_num(t.get("owed"))), int(_num(t.get("at_risk"))), int(_num(t.get("pending")))
+            if owed or risk or pending:
+                out.append(f"H&R：欠账 {owed} · 风险 {risk} · 待定 {pending}（去 H&R 账单核对）")
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"日报 H&R 段失败（忽略）：{err}")
+
+        # 2) 健康告警（error / warning + 首条标题）
+        try:
+            h = _data(self.get_health())
+            c = h.get("counts") or {}
+            err_n, warn_n = int(_num(c.get("error"))), int(_num(c.get("warning")))
+            if err_n or warn_n:
+                issues = h.get("issues") or []
+                first = str((issues[0].get("title") or "") if issues else "")[:40]
+                out.append(f"健康：错误 {err_n} / 警告 {warn_n}" + (f" — {first}" if first else "") + "（去健康自检）")
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"日报健康段失败（忽略）：{err}")
+
+        # 3) 订阅续期临期（days_left ≤ min_days 才列，避免每天刷固定数字）
+        try:
+            r = _data(self.get_rss_renew_state())
+            due = [x for x in (r.get("sites") or []) if isinstance(x, dict) and x.get("due")]
+            if due:
+                brief = "、".join(f"{x.get('site_name') or x.get('site_id')}({_num(x.get('days_left')):.0f}天)" for x in due[:4])
+                out.append(f"订阅续期：{len(due)} 站临期 — {brief}（去订阅凭据重签）")
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"日报续期段失败（忽略）：{err}")
+
+        # 4) 任务分布（20 秒缓存的轻量汇总，不做全量 status）
+        try:
+            sm = self._compute_summary() or {}
+            stopped = int(_num(sm.get("stopped_tasks")))
+            running = int(_num(sm.get("running_tasks")))
+            seeding = int(_num(sm.get("seeding_tasks")))
+            out.append(f"任务：共 {int(_num(sm.get('total_tasks')))} · 跑 {running} / 做种 {seeding} / 停 {stopped}")
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"日报任务段失败（忽略）：{err}")
+
+        # 5) 静默池规模（未完成 + 体积）
+        try:
+            ps = (_data(self.silent_pool()).get("summary") or {})
+            total = int(_num(ps.get("total")))
+            if total:
+                out.append(f"静默池：{total} 颗 / {_num(ps.get('size_gb')):.0f} GB · 未完成 {int(_num(ps.get('incomplete')))}")
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"日报静默池段失败（忽略）：{err}")
+
+        return out
+
     def notify_daily_report(self, cfg: Dict[str, Any]) -> bool:
-        """每日日报（可选；按 ``daily_hour`` 之后第一次扫描发一次）。"""
+        """每日日报（可选；按 ``daily_hour`` 之后第一次扫描发一次）。
+
+        19.17.37：正文除原「站点时魔明细」外，追加驾驶舱同款「今日要处理」要点
+        （H&R / 健康 / 续期 / 任务 / 静默池），逐项 try 隔离。
+        """
         if not cfg.get("daily"):
             return False
         try:
@@ -308,10 +383,12 @@ class NotifyMixin:
             if not lines:
                 return False
             body = "\n".join(lines[:20])
+            todo = self._daily_todo_lines()
+            todo_text = "\n".join(todo) if todo else "各项正常，无需处理"
+            text = f"站点时魔合计 {total:.2f} /h\n{body}\n\n【今日要处理】\n{todo_text}"
             return self.notify_event(
                 "daily", f"魔流·每日日报（{day}）",
-                f"站点时魔合计 {total:.2f} /h\n{body}",
-                dedup=day, level="info", ttl=20 * 3600)
+                text, dedup=day, level="info", ttl=20 * 3600)
         except Exception as err:  # noqa: BLE001
             logger.warning(f"魔流每日日报失败（忽略）：{err}")
             return False

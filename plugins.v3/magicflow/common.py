@@ -5,7 +5,7 @@
 任何模块都可以安全 `from ..common import ...`，不会产生循环导入。
 """
 
-__version__ = "19.17.36"
+__version__ = "19.17.37"
 
 import bisect
 import hashlib
