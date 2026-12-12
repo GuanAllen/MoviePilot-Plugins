@@ -524,6 +524,124 @@ class HealthMixin:
         except Exception as err:  # noqa: BLE001
             return Response(success=False, message=f"健康自检失败：{err}")
 
+    def get_consistency(self) -> Response:
+        """``GET /health/consistency`` —— 三方一致性体检（只读，19.17.39）。
+
+        把已有的三路核对串成一份报告：
+          1. 账本 × 下载器 —— ``get_report_drift()``（ledger_only 幽灵 / qb_only 未纳管）；
+          2. 下载器 × 磁盘 —— ``_missing_files_tick(apply=False)``（qB 标 missingFiles 的空壳种）；
+          3. 库内资产 × 磁盘 —— ``assets_library()`` 的 dest_missing（有落点记录但文件已不在）。
+
+        ★ 全程只读：不删种、不写账本、不 protect、不 add/recheck。每路单独 try，
+          任一路失败只显示「读取失败」，不影响其它路；60 秒热层缓存避免反复拉全量快照。
+        """
+        try:
+            from ..kvstore import cache_get, cache_set  # 延迟导入，不改模块级依赖
+            cached = cache_get(self, "health", "consistency", 60)
+            if isinstance(cached, dict):
+                return Response(success=True, data=cached)
+        except Exception:  # noqa: BLE001
+            cache_get = cache_set = None  # type: ignore
+
+        def _d(resp: Any) -> Dict[str, Any]:
+            x = getattr(resp, "data", None)
+            return x if isinstance(x, dict) else {}
+
+        ledger_qb: Dict[str, Any] = {"ok": True, "ledger": 0, "in_qb": 0,
+                                      "ledger_only": [], "qb_only": [], "checks": [], "error": ""}
+        try:
+            d = _d(self.get_report_drift())
+            drift = d.get("drift") or {}
+            cnt = drift.get("counts") or {}
+            led = d.get("ledger") or {}
+            ledger_qb.update({
+                "ledger": int(led.get("rows") or 0),
+                "in_qb": int(led.get("in_qb") or 0),
+                "ledger_only": list(drift.get("ledger_only") or [])[:50],
+                "qb_only": list(drift.get("qb_only") or [])[:50],
+                "ledger_only_n": int(cnt.get("ledger_only") or 0),
+                "qb_only_n": int(cnt.get("qb_only") or 0),
+                "checks": [c for c in ((d.get("views") or {}).get("checks") or [])
+                           if isinstance(c, dict) and not c.get("ok")],
+            })
+        except Exception as err:  # noqa: BLE001
+            ledger_qb.update({"ok": False, "error": str(err)[:120]})
+
+        qb_disk: Dict[str, Any] = {"ok": True, "count": 0, "items": [], "error": ""}
+        try:
+            rep = self._missing_files_tick(apply=False) or {}
+            qb_disk.update({
+                "count": int(rep.get("pending") or 0),
+                "items": [{"hash": str(i.get("hash") or ""), "title": str(i.get("title") or ""),
+                           "size_gb": i.get("size_gb"), "task_id": str(i.get("task_id") or "")}
+                          for i in (rep.get("items") or [])[:50] if isinstance(i, dict)],
+            })
+        except Exception as err:  # noqa: BLE001
+            qb_disk.update({"ok": False, "error": str(err)[:120]})
+
+        asset_disk: Dict[str, Any] = {"ok": True, "count": 0, "items": [], "error": ""}
+        try:
+            d = _d(self.assets_library())
+            cnt = d.get("counts") or {}
+            asset_disk["count"] = int(cnt.get("dest_missing") or 0)
+            asset_disk["total"] = int(cnt.get("total") or 0)
+            asset_disk["in_media"] = int(cnt.get("in_media") or 0)
+            asset_disk["items"] = [
+                {"title": str(r.get("title") or r.get("name") or ""),
+                 "dest": str(r.get("dest") or r.get("media_path") or ""),
+                 "hash": str(r.get("hash") or "")[:12]}
+                for r in (d.get("items") or [])
+                if isinstance(r, dict) and str(r.get("media_library") or "") == "dest_missing"
+            ][:50]
+        except Exception as err:  # noqa: BLE001
+            asset_disk.update({"ok": False, "error": str(err)[:120]})
+
+        findings: List[Dict[str, Any]] = []
+        if not ledger_qb.get("ok"):
+            findings.append({"level": "error", "title": "账本 × 下载器读取失败", "detail": ledger_qb.get("error", "")})
+        else:
+            if ledger_qb.get("ledger_only_n"):
+                findings.append({"level": "warning", "title": f"账本有、下载器没有（幽灵行）{ledger_qb['ledger_only_n']} 条",
+                                 "detail": "账本残留；确认是历史保留还是需要 tags/reconcile 清理"})
+            if ledger_qb.get("qb_only_n"):
+                findings.append({"level": "warning", "title": f"下载器有、账本没有（未纳管）{ledger_qb['qb_only_n']} 条",
+                                 "detail": "下载器里存在但魔流不认的种；核对是否外部添加"})
+            for c in ledger_qb.get("checks") or []:
+                findings.append({"level": "info", "title": str(c.get("name") or "互校断言"),
+                                 "detail": str(c.get("detail") or "")})
+        if not qb_disk.get("ok"):
+            findings.append({"level": "error", "title": "下载器 × 磁盘读取失败", "detail": qb_disk.get("error", "")})
+        elif qb_disk.get("count"):
+            findings.append({"level": "warning", "title": f"空壳种（qB 报文件已不在）{qb_disk['count']} 条",
+                             "detail": "种子挂着但磁盘文件已丢；不产魔力也不产上传"})
+        if not asset_disk.get("ok"):
+            findings.append({"level": "error", "title": "库内资产 × 磁盘读取失败", "detail": asset_disk.get("error", "")})
+        elif asset_disk.get("count"):
+            findings.append({"level": "warning", "title": f"资产落点已丢（媒体库）{asset_disk['count']} 条",
+                             "detail": "整理记录有落点但文件已不在，可能是库目录被挪/删"})
+
+        # ★ 诚实性：快速判据（qB 的 missingFiles 标记）可能漏报「文件实际不在但 qB 未标」
+        #   —— 实测 /health/scan 逐文件核盘能多找出几十颗幽灵种。这里固定加一条说明，
+        #   避免「0 空壳种」被误读成「文件都在」。
+        findings.append({
+            "level": "info",
+            "title": "快速判据的边界",
+            "detail": "空壳种数只看 qB 的 missingFiles 标记，可能漏报（文件不在但 qB 未标）。要精确逐文件核盘请用「挂种健康度自检」/health/scan（约 50 秒）。",
+        })
+        level = "error" if any(f["level"] == "error" for f in findings) else (
+            "warning" if any(f["level"] == "warning" for f in findings) else "ok")
+        out = {
+            "level": level, "findings": findings,
+            "ledger_qb": ledger_qb, "qb_disk": qb_disk, "asset_disk": asset_disk,
+            "checked_at": time.time(),
+        }
+        try:
+            if cache_set is not None:
+                cache_set(self, "health", "consistency", out, 60)
+        except Exception:  # noqa: BLE001
+            pass
+        return Response(success=True, data=out)
+
     def _health_log_delta(self, data: Dict[str, Any]) -> None:
         """只在问题集合发生变化时写一条日志（避免每轮刷屏）。"""
         try:

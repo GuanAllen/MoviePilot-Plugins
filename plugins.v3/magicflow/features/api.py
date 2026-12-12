@@ -28,6 +28,7 @@ _ROUTES = (
     ("/status", "get_status", "GET", "获取魔流总览"),
     ("/health", "get_health", "GET", "健康自检:任务失败/卡死·时魔下滑·磁盘贴上限(按严重度排序)"),
     ("/health/scan", "health_scan", "GET", "挂种健康度自检(只读):逐文件核盘找空转/缺文件的种 + 其中欠 H&R 的风险"),
+    ("/health/consistency", "get_consistency", "GET", "三方一致性体检:账本×下载器×磁盘(只读,60s 缓存)"),
     ("/recon", "get_recon", "GET", "站点对账:本地实挂 vs 站点认账 vs 台账(找出挂着但站点不认的种)"),
     ("/features", "features_overview", "GET", "功能注册表（契约③）：登记项 + 开启状态"),
 
