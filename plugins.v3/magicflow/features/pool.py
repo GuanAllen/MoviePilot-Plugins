@@ -11,14 +11,67 @@
   * 返回该池的 总量/已用/剩余 + 「80% 阈值」下本任务还能占多少（``budget_gb``）。
 """
 
+import json
 import os
 import shutil
+import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.schemas import Response
 
 # ★ 池盘阈值：任务占用的体积上限 = （池总量 × 阈值 − 池已用），保证池不过 80%
 POOL_THRESHOLD = 0.8
+
+# ★ 19.17.38：每日水位采样（同 trend 日报模式：同日覆盖、原子写、保留 30 天）
+_CAP_KEEP_DAYS = 30
+_CAP_LOCK = threading.Lock()
+
+
+def _cap_path(plugin: Any) -> str:
+    """容量历史落盘路径（插件数据目录 capacity_history.json；拿不到目录返回空）。"""
+    try:
+        base = plugin.get_data_path()
+    except Exception:  # noqa: BLE001
+        return ""
+    return os.path.join(str(base), "capacity_history.json") if base else ""
+
+
+def _cap_load(plugin: Any) -> Dict[str, Any]:
+    """读容量历史（文件缺失/损坏 → 空；不缓存，量小）。"""
+    path = _cap_path(plugin)
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if isinstance(raw, dict):
+            return {str(k): v for k, v in raw.items() if isinstance(v, list)}
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
+def _cap_save(plugin: Any, data: Dict[str, Any]) -> None:
+    """原子落盘（tmp + os.replace）；失败静默，不让记账影响任何业务。"""
+    path = _cap_path(plugin)
+    if not path:
+        return
+    try:
+        with _CAP_LOCK:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False)
+            os.replace(tmp, path)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _cap_gb(v: Any) -> float:
+    try:
+        return round(float(v or 0) / 1024 ** 3, 2)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 class PoolMixin:
@@ -123,3 +176,108 @@ class PoolMixin:
             "budget_gb": round(budget / 1024 ** 3, 1),
             "pools": pools,
         })
+
+    def capacity_sample(self) -> bool:
+        """每日采一次各池水位（同日覆盖；由 notify_sweep 周期心跳调用，每天最多落一次盘）。
+
+        只采真实 statvfs 结果，不采任务口径。失败静默 —— 采样绝不能影响通知/监控。
+        返回是否真的落了盘（同日同值不重复写）。
+        """
+        try:
+            day = time.strftime("%Y-%m-%d", time.localtime())
+            data = _cap_load(self)
+            point = []
+            for name, container in self._pool_dirs():
+                info = self._usage(container)
+                if not info:
+                    continue
+                point.append({
+                    "name": name, "path": container,
+                    "total_gb": _cap_gb(info.get("total")),
+                    "used_gb": _cap_gb(info.get("used")),
+                    "free_gb": _cap_gb(info.get("free")),
+                    "pct": round(float(info.get("pct") or 0), 2),
+                })
+            if not point:
+                return False
+            prev = data.get(day) or []
+            if prev == point:
+                return False
+            data[day] = point
+            # 超出保留天数：按日期字符串裁剪（ISO 日期可字典序比较）
+            if len(data) > _CAP_KEEP_DAYS:
+                for k in sorted(data.keys())[: len(data) - _CAP_KEEP_DAYS]:
+                    data.pop(k, None)
+            _cap_save(self, data)
+            return True
+        except Exception as err:  # noqa: BLE001
+            from app.sdk.logging import logger  # 延迟导入，避免模块级依赖
+            logger.warning(f"魔流容量采样失败（忽略）：{err}")
+            return False
+
+    def get_capacity_trend(self, days: int = 14) -> Response:
+        """``GET /pool/capacity`` —— 容量水位趋势 + 剩余天数估算（只读）。
+
+        返回 ``{pools:[{name,path,now,free_gb,days_left,days_data,slope_gb,...}], sampled_days, note}``。
+        ``days_left`` 只有在**同一池有 ≥3 天历史且近期确实在涨**时才给数；否则 None + 说明，
+        绝不拿 1~2 个点外推（那是误导）。异常一律静默返回空，不影响前端其它卡片。
+        """
+        try:
+            hist = _cap_load(self)
+            sampled = sorted(hist.keys())
+            n = max(3, min(int(days or 14), _CAP_KEEP_DAYS))
+            recent = sampled[-n:]
+            # 当前实时快照（保证「现在」一定新鲜，哪怕还没采过历史）
+            live = []
+            for name, container in self._pool_dirs():
+                info = self._usage(container)
+                if not info:
+                    continue
+                live.append({
+                    "name": name, "path": container,
+                    "total_gb": _cap_gb(info.get("total")),
+                    "used_gb": _cap_gb(info.get("used")),
+                    "free_gb": _cap_gb(info.get("free")),
+                    "pct": round(float(info.get("pct") or 0), 2),
+                })
+            by_pool: Dict[str, List[Tuple[str, float, float]]] = {}
+            for day in recent:
+                for row in (hist.get(day) or []):
+                    if not isinstance(row, dict):
+                        continue
+                    key = str(row.get("path") or row.get("name") or "")
+                    if not key:
+                        continue
+                    by_pool.setdefault(key, []).append(
+                        (day, float(row.get("used_gb") or 0), float(row.get("free_gb") or 0)))
+            out = []
+            for cur in live:
+                key = str(cur.get("path") or cur.get("name") or "")
+                pts = by_pool.get(key) or []
+                # 用当日实时值替换/补上最后一点（历史最后一天可能是昨天）
+                series = [{"day": d, "used_gb": u, "free_gb": f} for d, u, f in pts]
+                days_left: Optional[float] = None
+                reason = ""
+                slope = 0.0
+                if len(series) >= 3:
+                    # 首末法估日均增速（简单、抗噪；比最小二乘更易解释）
+                    span = max(1, len(series) - 1)
+                    slope = round((series[-1]["used_gb"] - series[0]["used_gb"]) / span, 2)
+                    free = float(cur.get("free_gb") or 0)
+                    if slope > 0.1:
+                        days_left = max(0.0, round(free / slope, 1))
+                    else:
+                        reason = "近期水位平稳或下降，不预估"
+                else:
+                    reason = f"历史仅 {len(series)} 天（需 ≥3 天），继续积累中"
+                out.append({**cur, "days_left": days_left, "slope_gb_per_day": slope,
+                            "days_data": len(series), "reason": reason,
+                            "series": series[-14:]})
+            return Response(success=True, data={
+                "pools": out, "sampled_days": len(sampled),
+                "note": "首次采样后需积累 ≥3 天才给剩余天数预估" if len(sampled) < 3 else "",
+            })
+        except Exception as err:  # noqa: BLE001
+            from app.sdk.logging import logger  # 延迟导入
+            logger.warning(f"魔流容量趋势读取失败（忽略）：{err}")
+            return Response(success=True, data={"pools": [], "sampled_days": 0, "note": "读取失败"})

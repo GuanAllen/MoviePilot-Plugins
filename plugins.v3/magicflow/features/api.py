@@ -24,6 +24,7 @@ _AUTH = "bear"
 _ROUTES = (
     # ── 概览 / 状态（6 条）
     ("/pool", "pool_info", "GET", "池盘空间（按目录分池：总量/已用/80% 阈值下的可占体积）"),
+    ("/pool/capacity", "get_capacity_trend", "GET", "容量水位趋势 + 剩余天数估算（只读，≥3 天历史才预估）"),
     ("/status", "get_status", "GET", "获取魔流总览"),
     ("/health", "get_health", "GET", "健康自检:任务失败/卡死·时魔下滑·磁盘贴上限(按严重度排序)"),
     ("/health/scan", "health_scan", "GET", "挂种健康度自检(只读):逐文件核盘找空转/缺文件的种 + 其中欠 H&R 的风险"),

@@ -404,6 +404,15 @@ class NotifyMixin:
             cache_set(self, "notify", "sweep-ts", int(time.time()), NOTIFY_SWEEP_INTERVAL)
         fired: List[Dict[str, Any]] = []
 
+        # ★ 19.17.38：每日水位采样（同一天一次；同日覆盖 + 原子写，失败静默）。
+        # 挂在这里复用站点监控的周期心跳，不新增调度器；采样绝不影响通知扫描。
+        try:
+            if cache_get(self, "pool", "capacity-sample-day", 86400) is None:
+                if self.capacity_sample():
+                    cache_set(self, "pool", "capacity-sample-day", time.strftime("%Y-%m-%d"), 86400)
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"魔流容量采样挂载失败（忽略）：{err}")
+
         caps = self.notify_check_capacity(cfg)
         if caps:
             lines = [f"· {c['name']}（{c['path']}）：已用 {c['pct']}%，剩 {c['free_gb']}GB" for c in caps[:6]]
